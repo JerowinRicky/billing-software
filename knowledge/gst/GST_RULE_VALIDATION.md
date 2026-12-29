@@ -1,0 +1,12 @@
+# VyaparFlow GST Legal Rule Validation Matrix
+
+| Rule | Official Source | Implemented Behavior | Test Coverage | Remaining Limitation |
+|---|---|---|---|---|
+| **Composition outward tax prohibition** | Section 10(4), CGST Act 2017 | Outward `sale` / `sale_return` with `taxPaise > 0` rejected for `composition` and `unregistered` companies. | `phase8_3_1_1.test.cjs` | Composition flat-rate tax liability (e.g. 1% / 5% / 6% CMP-08) is not auto-computed. |
+| **Bill of Supply & declaration** | Section 31(3)(c), CGST Act 2017 & Rule 49 | `InvoicePrintModal` renders `BILL OF SUPPLY` with *"Composition taxable person, not eligible to collect tax on supplies"* for composition sales. | Live GUI & `phase8_3_1_1.test.cjs` | N/A |
+| **Composition inter-state restriction** | Section 10(2)(c), CGST Act 2017 | Inter-state `sale` rejected for `composition` taxpayers. | `phase8_3_1_1.test.cjs` | Services threshold exception under Section 10(2A) is not separately modeled. |
+| **No Input Tax Credit for composition/unregistered** | Section 10(4) & Section 16, CGST Act 2017 | `purchase` / `purchase_return` by `composition` or `unregistered` companies do NOT post to `Input GST Credit`; tax is capitalized into `Inventory Asset` / `Purchase Account` & WAC. | `phase8_3_1_1.test.cjs` | N/A |
+| **UTGST vs SGST classification** | Section 2(114) CGST Act & Section 1 UTGST Act 2017 | UTs without legislature (`04` Chandigarh, `26` DNH&DD, `31` Lakshadweep, `35` A&N Islands, `38` Ladakh, `97` Other Territory) use `cgst_utgst`; UTs with legislature (`07` Delhi, `34` Puducherry, `01` J&K) use `cgst_sgst`. | `phase8_3_1.test.cjs` & `phase8_3_1_1.test.cjs` | N/A |
+| **Place of Supply override audit** | Sections 10–13, IGST Act 2017 | Manual override away from party state requires `pos_override_reason` and persists `place_of_supply_state_code` + `pos_override_reason`. | `phase8_3_1_1.test.cjs` | Automatic Section 12/13 determination by transaction sub-category requires manual POS selection. |
+| **HSN/SAC format validation** | CBIC Notification 78/2020-CT | `validateHsnSac()` supports configurable 2/4/6/8-digit HSN and 4/6-digit `99xxxx` SAC (`formatOnly: true`). | `phase8_3_1.test.cjs` & `phase8_3_1_1.test.cjs` | Does not verify against full CBIC HSN/SAC tariff database. |
+| **5 Tax Classifications** | CGST / IGST Acts | `taxable`, `exempt`, `nil_rated`, `non_gst`, `zero_rated` stored distinctly on items and `transaction_items`. | `phase8_3_1.test.cjs` & `phase8_3_1_1.test.cjs` | Zero-rated with IGST payment (IGST refund route) requires future export module. |

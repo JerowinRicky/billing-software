@@ -1,0 +1,52 @@
+"use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
+Object.defineProperty(exports, "__esModule", { value: true });
+const electron_1 = require("electron");
+const node_path_1 = __importDefault(require("node:path"));
+const database_1 = require("./db/database");
+const registerHandlers_1 = require("./ipc/registerHandlers");
+let mainWindow = null;
+let dbManager = null;
+function createMainWindow() {
+    mainWindow = new electron_1.BrowserWindow({
+        width: 1280,
+        height: 820,
+        minWidth: 1024,
+        minHeight: 680,
+        title: 'VyaparFlow — Billing & Accounting',
+        backgroundColor: '#f4f6f9',
+        webPreferences: {
+            preload: node_path_1.default.join(__dirname, 'preload.js'),
+            contextIsolation: true,
+            nodeIntegration: false,
+        },
+    });
+    const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+    if (devServerUrl) {
+        void mainWindow.loadURL(devServerUrl);
+    }
+    else {
+        void mainWindow.loadFile(node_path_1.default.join(__dirname, '..', '..', 'dist', 'index.html'));
+    }
+    mainWindow.on('closed', () => {
+        mainWindow = null;
+    });
+}
+electron_1.app.whenReady().then(async () => {
+    dbManager = await database_1.DatabaseManager.create(electron_1.app.getPath('userData'));
+    (0, registerHandlers_1.registerIpcHandlers)(dbManager);
+    createMainWindow();
+    electron_1.app.on('activate', () => {
+        if (electron_1.BrowserWindow.getAllWindows().length === 0) {
+            createMainWindow();
+        }
+    });
+});
+electron_1.app.on('window-all-closed', () => {
+    dbManager?.close();
+    if (process.platform !== 'darwin') {
+        electron_1.app.quit();
+    }
+});
