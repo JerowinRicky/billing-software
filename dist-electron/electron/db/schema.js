@@ -9,7 +9,7 @@ const node_fs_1 = __importDefault(require("node:fs"));
 const fiscalYear_1 = require("../../shared/fiscalYear");
 const money_1 = require("../../shared/money");
 const sqlHelpers_1 = require("./sqlHelpers");
-exports.SCHEMA_VERSION = 11;
+exports.SCHEMA_VERSION = 17;
 exports.CHART_OF_ACCOUNTS = [
     { code: '1010', name: 'Cash in Hand', group_type: 'asset', normal_balance: 'debit' },
     { code: '1020', name: 'Bank Account', group_type: 'asset', normal_balance: 'debit' },
@@ -20,6 +20,7 @@ exports.CHART_OF_ACCOUNTS = [
     { code: '1300', name: 'Input GST Credit', group_type: 'asset', normal_balance: 'debit' },
     { code: '1310', name: 'Input Cess Credit', group_type: 'asset', normal_balance: 'debit' },
     { code: '1320', name: 'RCM ITC Clearing', group_type: 'asset', normal_balance: 'debit' },
+    { code: '1330', name: 'GST Electronic Cash Ledger', group_type: 'asset', normal_balance: 'debit' },
     { code: '2100', name: 'Accounts Payable', group_type: 'liability', normal_balance: 'credit' },
     { code: '2150', name: 'Customer Advances', group_type: 'liability', normal_balance: 'credit' },
     { code: '2200', name: 'Cheques Issued (PDC)', group_type: 'liability', normal_balance: 'credit' },
@@ -1279,4 +1280,319 @@ function runCompanyMigrations(db, options) {
         }
         db.run('PRAGMA foreign_keys = ON;');
     }
+    if (currentVersion < 12) {
+        db.run('BEGIN TRANSACTION;');
+        try {
+            const txnCols = new Set((0, sqlHelpers_1.queryAll)(db, 'PRAGMA table_info(transactions);').map((c) => c.name));
+            if (!txnCols.has('original_txn_id')) {
+                db.run('ALTER TABLE transactions ADD COLUMN original_txn_id INTEGER REFERENCES transactions(id);');
+            }
+            if (!txnCols.has('credit_note_tax_mode')) {
+                db.run("ALTER TABLE transactions ADD COLUMN credit_note_tax_mode TEXT NOT NULL DEFAULT 'gst_tax_adjust';");
+            }
+            if (!txnCols.has('lut_bond_ref')) {
+                db.run("ALTER TABLE transactions ADD COLUMN lut_bond_ref TEXT NOT NULL DEFAULT '';");
+            }
+            db.run('CREATE INDEX IF NOT EXISTS idx_txn_original ON transactions(original_txn_id);');
+            const fkViolations = (0, sqlHelpers_1.queryAll)(db, 'PRAGMA foreign_key_check;');
+            if (fkViolations.length > 0) {
+                throw new Error(`Foreign key check failed during v12 migration: ${JSON.stringify(fkViolations[0])}`);
+            }
+            const integrity = (0, sqlHelpers_1.queryOne)(db, 'PRAGMA integrity_check;');
+            if (integrity?.integrity_check !== 'ok') {
+                throw new Error('PRAGMA integrity_check failed during v12 migration.');
+            }
+            db.run("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '12')");
+            db.run('COMMIT;');
+        }
+        catch (err) {
+            db.run('ROLLBACK;');
+            throw err;
+        }
+    }
+    if (currentVersion < 13) {
+        db.run('BEGIN TRANSACTION;');
+        try {
+            ensureColumn(db, 'transactions', 'recipient_gstin', "TEXT NOT NULL DEFAULT ''");
+            ensureColumn(db, 'transactions', 'recipient_registered', 'INTEGER NOT NULL DEFAULT 0');
+            ensureColumn(db, 'transactions', 'original_supply_fy', "TEXT NOT NULL DEFAULT ''");
+            ensureColumn(db, 'transactions', 'recipient_itc_reversed', 'INTEGER NOT NULL DEFAULT 0');
+            ensureColumn(db, 'transactions', 'itc_reversal_ref', "TEXT NOT NULL DEFAULT ''");
+            ensureColumn(db, 'transactions', 'tax_incidence_not_passed', 'INTEGER NOT NULL DEFAULT 0');
+            ensureColumn(db, 'transactions', 'output_tax_adj_eligible', 'INTEGER NOT NULL DEFAULT 1');
+            ensureColumn(db, 'transactions', 'ineligibility_reason', "TEXT NOT NULL DEFAULT ''");
+            ensureColumn(db, 'transactions', 'sec34_rule_version', "TEXT NOT NULL DEFAULT ''");
+            ensureColumn(db, 'rcm_settlements', 'cgst_paise', 'INTEGER NOT NULL DEFAULT 0');
+            ensureColumn(db, 'rcm_settlements', 'sgst_paise', 'INTEGER NOT NULL DEFAULT 0');
+            ensureColumn(db, 'rcm_settlements', 'utgst_paise', 'INTEGER NOT NULL DEFAULT 0');
+            ensureColumn(db, 'rcm_settlements', 'igst_paise', 'INTEGER NOT NULL DEFAULT 0');
+            ensureColumn(db, 'rcm_settlements', 'cess_paise', 'INTEGER NOT NULL DEFAULT 0');
+            ensureColumn(db, 'rcm_settlements', 'is_reversed', 'INTEGER NOT NULL DEFAULT 0');
+            ensureColumn(db, 'rcm_settlements', 'reversed_at', 'TEXT');
+            ensureColumn(db, 'rcm_settlements', 'reversal_journal_id', 'INTEGER REFERENCES journal_entries(id)');
+            ensureColumn(db, 'rcm_settlements', 'reversal_reason', "TEXT NOT NULL DEFAULT ''");
+            db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_rcm_settlement_unique_ref ON rcm_settlements(transaction_id, reference_no) WHERE reference_no != '' AND is_reversed = 0;");
+            const fkViolations = (0, sqlHelpers_1.queryAll)(db, 'PRAGMA foreign_key_check;');
+            if (fkViolations.length > 0) {
+                throw new Error(`Foreign key check failed during v13 migration: ${JSON.stringify(fkViolations[0])}`);
+            }
+            const integrity = (0, sqlHelpers_1.queryOne)(db, 'PRAGMA integrity_check;');
+            if (integrity?.integrity_check !== 'ok') {
+                throw new Error('PRAGMA integrity_check failed during v13 migration.');
+            }
+            db.run("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '13')");
+            db.run('COMMIT;');
+        }
+        catch (err) {
+            db.run('ROLLBACK;');
+            throw err;
+        }
+    }
+    if (currentVersion < 14) {
+        db.run('BEGIN TRANSACTION;');
+        try {
+            db.run(`INSERT OR IGNORE INTO accounts (code, name, group_type, normal_balance, is_system)
+         VALUES ('1330', 'GST Electronic Cash Ledger', 'asset', 'debit', 1)`);
+            db.run(`
+        CREATE TABLE IF NOT EXISTS gst_cash_ledger_deposits (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          deposit_date TEXT NOT NULL,
+          account_id INTEGER NOT NULL REFERENCES accounts(id),
+          challan_no TEXT NOT NULL,
+          cin TEXT NOT NULL DEFAULT '',
+          tax_period TEXT NOT NULL DEFAULT '',
+          cgst_paise INTEGER NOT NULL DEFAULT 0,
+          sgst_paise INTEGER NOT NULL DEFAULT 0,
+          utgst_paise INTEGER NOT NULL DEFAULT 0,
+          igst_paise INTEGER NOT NULL DEFAULT 0,
+          cess_paise INTEGER NOT NULL DEFAULT 0,
+          total_paise INTEGER NOT NULL CHECK (total_paise > 0),
+          notes TEXT NOT NULL DEFAULT '',
+          journal_id INTEGER REFERENCES journal_entries(id),
+          is_reversed INTEGER NOT NULL DEFAULT 0,
+          reversed_at TEXT,
+          reversal_journal_id INTEGER REFERENCES journal_entries(id),
+          reversal_reason TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+      `);
+            db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_gst_cash_deposit_challan ON gst_cash_ledger_deposits(challan_no) WHERE is_reversed = 0;");
+            db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_gst_cash_deposit_cin ON gst_cash_ledger_deposits(cin) WHERE cin != '' AND is_reversed = 0;");
+            ensureColumn(db, 'rcm_settlements', 'tax_period', "TEXT NOT NULL DEFAULT ''");
+            ensureColumn(db, 'rcm_settlements', 'offset_type', "TEXT NOT NULL DEFAULT 'cash_ledger'");
+            const fkViolations = (0, sqlHelpers_1.queryAll)(db, 'PRAGMA foreign_key_check;');
+            if (fkViolations.length > 0) {
+                throw new Error(`Foreign key check failed during v14 migration: ${JSON.stringify(fkViolations[0])}`);
+            }
+            const integrity = (0, sqlHelpers_1.queryOne)(db, 'PRAGMA integrity_check;');
+            if (integrity?.integrity_check !== 'ok') {
+                throw new Error('PRAGMA integrity_check failed during v14 migration.');
+            }
+            db.run("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '14')");
+            db.run('COMMIT;');
+        }
+        catch (err) {
+            db.run('ROLLBACK;');
+            throw err;
+        }
+    }
+    if (currentVersion < 15) {
+        db.run('BEGIN TRANSACTION;');
+        try {
+            db.run(`
+        CREATE TABLE IF NOT EXISTS gst_return_preparations (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          return_type TEXT NOT NULL CHECK (return_type IN ('GSTR1', 'GSTR3B')),
+          period_key TEXT NOT NULL,
+          period_mode TEXT NOT NULL CHECK (period_mode IN ('monthly', 'quarterly')),
+          from_date TEXT NOT NULL,
+          to_date TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'prepared' CHECK (status IN ('not_prepared', 'prepared', 'validation_errors', 'ready_for_review', 'exported')),
+          summary_json TEXT NOT NULL DEFAULT '{}',
+          validation_errors_count INTEGER NOT NULL DEFAULT 0,
+          prepared_at TEXT NOT NULL DEFAULT (datetime('now')),
+          exported_at TEXT,
+          UNIQUE(return_type, period_key)
+        );
+      `);
+            db.run(`
+        CREATE TABLE IF NOT EXISTS gst_period_locks (
+          period_key TEXT PRIMARY KEY,
+          locked_at TEXT NOT NULL DEFAULT (datetime('now')),
+          notes TEXT NOT NULL DEFAULT ''
+        );
+      `);
+            const fkViolations = (0, sqlHelpers_1.queryAll)(db, 'PRAGMA foreign_key_check;');
+            if (fkViolations.length > 0) {
+                throw new Error(`Foreign key check failed during v15 migration: ${JSON.stringify(fkViolations[0])}`);
+            }
+            const integrity = (0, sqlHelpers_1.queryOne)(db, 'PRAGMA integrity_check;');
+            if (integrity?.integrity_check !== 'ok') {
+                throw new Error('PRAGMA integrity_check failed during v15 migration.');
+            }
+            db.run("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '15')");
+            db.run('COMMIT;');
+        }
+        catch (err) {
+            db.run('ROLLBACK;');
+            throw err;
+        }
+    }
+    if (currentVersion < 16) {
+        db.run('BEGIN TRANSACTION;');
+        try {
+            db.run(`
+        CREATE TABLE IF NOT EXISTS gst2b_imports (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          period_key TEXT NOT NULL,
+          rtnprd TEXT NOT NULL,
+          gstin TEXT NOT NULL,
+          gen_dt TEXT NOT NULL DEFAULT '',
+          source_filename TEXT NOT NULL,
+          file_hash TEXT NOT NULL UNIQUE,
+          raw_json TEXT NOT NULL,
+          unsupported_sections TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL DEFAULT 'imported' CHECK (status IN ('imported', 'superseded', 'rejected')),
+          total_docs INTEGER NOT NULL DEFAULT 0,
+          duplicate_docs INTEGER NOT NULL DEFAULT 0,
+          rejected_docs INTEGER NOT NULL DEFAULT 0,
+          imported_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+      `);
+            db.run(`
+        CREATE TABLE IF NOT EXISTS gst2b_documents (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          import_id INTEGER NOT NULL REFERENCES gst2b_imports(id) ON DELETE CASCADE,
+          period_key TEXT NOT NULL,
+          section TEXT NOT NULL,
+          supplier_gstin TEXT NOT NULL DEFAULT '',
+          supplier_name TEXT NOT NULL DEFAULT '',
+          doc_type TEXT NOT NULL DEFAULT 'INV',
+          doc_number TEXT NOT NULL,
+          doc_number_norm TEXT NOT NULL,
+          doc_date TEXT NOT NULL,
+          orig_doc_number TEXT NOT NULL DEFAULT '',
+          orig_doc_date TEXT NOT NULL DEFAULT '',
+          pos TEXT NOT NULL DEFAULT '',
+          is_rcm INTEGER NOT NULL DEFAULT 0,
+          itc_avl TEXT NOT NULL DEFAULT 'Y',
+          itc_avl_reason TEXT NOT NULL DEFAULT '',
+          port_code TEXT NOT NULL DEFAULT '',
+          taxable_paise INTEGER NOT NULL DEFAULT 0,
+          igst_paise INTEGER NOT NULL DEFAULT 0,
+          cgst_paise INTEGER NOT NULL DEFAULT 0,
+          sgst_paise INTEGER NOT NULL DEFAULT 0,
+          utgst_paise INTEGER NOT NULL DEFAULT 0,
+          cess_paise INTEGER NOT NULL DEFAULT 0,
+          total_paise INTEGER NOT NULL DEFAULT 0,
+          raw_doc_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+      `);
+            db.run('CREATE INDEX IF NOT EXISTS idx_gst2b_doc_lookup ON gst2b_documents(period_key, supplier_gstin, doc_number_norm);');
+            db.run(`
+        CREATE TABLE IF NOT EXISTS gst2b_document_lines (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          document_id INTEGER NOT NULL REFERENCES gst2b_documents(id) ON DELETE CASCADE,
+          line_num INTEGER NOT NULL DEFAULT 1,
+          rate_percent REAL NOT NULL DEFAULT 0,
+          taxable_paise INTEGER NOT NULL DEFAULT 0,
+          igst_paise INTEGER NOT NULL DEFAULT 0,
+          cgst_paise INTEGER NOT NULL DEFAULT 0,
+          sgst_paise INTEGER NOT NULL DEFAULT 0,
+          cess_paise INTEGER NOT NULL DEFAULT 0,
+          itc_avl TEXT NOT NULL DEFAULT 'Y'
+        );
+      `);
+            db.run(`
+        CREATE TABLE IF NOT EXISTS gst2b_reconciliation (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          period_key TEXT NOT NULL,
+          import_id INTEGER NOT NULL REFERENCES gst2b_imports(id) ON DELETE CASCADE,
+          gst2b_doc_id INTEGER REFERENCES gst2b_documents(id) ON DELETE CASCADE,
+          purchase_txn_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
+          recon_status TEXT NOT NULL CHECK (recon_status IN (
+            'matched','matched_with_difference','missing_in_books','missing_in_gstr2b',
+            'duplicate_in_gstr2b','possible_match','amended_document','credit_note_mismatch',
+            'ineligible_itc','manual_review'
+          )),
+          taxable_diff_paise INTEGER NOT NULL DEFAULT 0,
+          igst_diff_paise INTEGER NOT NULL DEFAULT 0,
+          cgst_diff_paise INTEGER NOT NULL DEFAULT 0,
+          sgst_diff_paise INTEGER NOT NULL DEFAULT 0,
+          cess_diff_paise INTEGER NOT NULL DEFAULT 0,
+          eligibility_decision TEXT NOT NULL DEFAULT 'pending_review' CHECK (eligibility_decision IN (
+            'pending_review','eligible','ineligible','blocked_17_5','reversed','claimed'
+          )),
+          eligibility_reason TEXT NOT NULL DEFAULT '',
+          reviewer_note TEXT NOT NULL DEFAULT '',
+          decision_date TEXT NOT NULL DEFAULT '',
+          claimed_in_period TEXT NOT NULL DEFAULT '',
+          candidate_txn_ids TEXT NOT NULL DEFAULT '[]',
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+      `);
+            db.run('CREATE INDEX IF NOT EXISTS idx_gst2b_recon_period ON gst2b_reconciliation(period_key, recon_status);');
+            const fkViolations = (0, sqlHelpers_1.queryAll)(db, 'PRAGMA foreign_key_check;');
+            if (fkViolations.length > 0) {
+                throw new Error(`Foreign key check failed during v16 migration: ${JSON.stringify(fkViolations[0])}`);
+            }
+            const integrity = (0, sqlHelpers_1.queryOne)(db, 'PRAGMA integrity_check;');
+            if (integrity?.integrity_check !== 'ok') {
+                throw new Error('PRAGMA integrity_check failed during v16 migration.');
+            }
+            db.run("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '16')");
+            db.run('COMMIT;');
+        }
+        catch (err) {
+            db.run('ROLLBACK;');
+            throw err;
+        }
+    }
+    if (currentVersion < 17) {
+        db.run('BEGIN TRANSACTION;');
+        try {
+            ensureColumn(db, 'gst2b_imports', 'itc_summary_json', "TEXT NOT NULL DEFAULT '{}'");
+            ensureColumn(db, 'gst2b_documents', 'ims_status', "TEXT NOT NULL DEFAULT 'not_specified'");
+            ensureColumn(db, 'gst2b_documents', 'portal_itc_category', "TEXT NOT NULL DEFAULT 'available'");
+            ensureColumn(db, 'gst2b_reconciliation', 'claimed_igst_paise', 'INTEGER NOT NULL DEFAULT 0');
+            ensureColumn(db, 'gst2b_reconciliation', 'claimed_cgst_paise', 'INTEGER NOT NULL DEFAULT 0');
+            ensureColumn(db, 'gst2b_reconciliation', 'claimed_sgst_paise', 'INTEGER NOT NULL DEFAULT 0');
+            ensureColumn(db, 'gst2b_reconciliation', 'claimed_cess_paise', 'INTEGER NOT NULL DEFAULT 0');
+            db.run(`
+        CREATE TABLE IF NOT EXISTS gst2b_itc_claims (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          recon_id INTEGER NOT NULL REFERENCES gst2b_reconciliation(id) ON DELETE CASCADE,
+          period_key TEXT NOT NULL,
+          action_type TEXT NOT NULL CHECK (action_type IN ('claim', 'reversal', 'reclaim')),
+          igst_paise INTEGER NOT NULL DEFAULT 0,
+          cgst_paise INTEGER NOT NULL DEFAULT 0,
+          sgst_paise INTEGER NOT NULL DEFAULT 0,
+          cess_paise INTEGER NOT NULL DEFAULT 0,
+          reason TEXT NOT NULL DEFAULT '',
+          rule_ref TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+      `);
+            db.run('CREATE INDEX IF NOT EXISTS idx_gst2b_claims_recon ON gst2b_itc_claims(recon_id, period_key);');
+            const fkViolations = (0, sqlHelpers_1.queryAll)(db, 'PRAGMA foreign_key_check;');
+            if (fkViolations.length > 0) {
+                throw new Error(`Foreign key check failed during v17 migration: ${JSON.stringify(fkViolations[0])}`);
+            }
+            const integrity = (0, sqlHelpers_1.queryOne)(db, 'PRAGMA integrity_check;');
+            if (integrity?.integrity_check !== 'ok') {
+                throw new Error('PRAGMA integrity_check failed during v17 migration.');
+            }
+            db.run("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '17')");
+            db.run('COMMIT;');
+        }
+        catch (err) {
+            db.run('ROLLBACK;');
+            throw err;
+        }
+    }
+    // Performance indexes for large-scale transaction, line-item, and ledger queries
+    db.run('CREATE INDEX IF NOT EXISTS idx_txn_date ON transactions(txn_date);');
+    db.run('CREATE INDEX IF NOT EXISTS idx_txn_items_txn ON transaction_items(transaction_id);');
+    db.run('CREATE INDEX IF NOT EXISTS idx_ledger_txn ON ledger_entries(transaction_id);');
 }

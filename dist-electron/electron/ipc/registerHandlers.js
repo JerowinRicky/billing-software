@@ -44,7 +44,8 @@ function registerIpcHandlers(dbManager) {
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ITEM_ADJUST_STOCK, (_e, input) => dbManager.withWriteLock(() => dbManager.masters.adjustStock(input)));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ITEM_STOCK_MOVEMENTS, (_e, itemId) => dbManager.masters.getStockMovements(itemId));
     // Transactions
-    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_LIST, (_e, txnTypes) => dbManager.transactions.listTransactions(txnTypes));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_LIST, (_e, txnTypes, opts) => dbManager.transactions.listTransactions(txnTypes, opts));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_LIST_PAGE, (_e, txnTypes, opts) => dbManager.transactions.listTransactionsPage(txnTypes, opts));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_DETAIL, (_e, txnId) => dbManager.transactions.getTransactionDetail(txnId));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_NEXT_NUMBER, (_e, txnType) => dbManager.transactions.getNextTxnNumber(txnType));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_CREATE, (_e, input) => dbManager.withWriteLock(() => dbManager.transactions.createTransaction(input)));
@@ -150,6 +151,25 @@ function registerIpcHandlers(dbManager) {
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.REPORT_WAREHOUSE_VALUATION, (_e, warehouseId) => dbManager.reports.getWarehouseValuationReport(warehouseId));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.RCM_RULE_LIST, () => dbManager.transactions.listRcmRules());
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.RCM_SETTLE, (_e, input) => dbManager.withWriteLock(() => dbManager.transactions.settleRcmLiability(input)));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.RCM_SETTLEMENT_LIST, (_e, transactionId) => dbManager.transactions.listRcmSettlements(transactionId));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.RCM_SETTLEMENT_REVERSE, (_e, settlementId, reason) => dbManager.withWriteLock(() => dbManager.transactions.reverseRcmSettlement(settlementId, reason)));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.GST_CASH_DEPOSIT, (_e, input) => dbManager.withWriteLock(() => dbManager.transactions.depositGstCashLedger(input)));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.GST_CASH_DEPOSIT_LIST, () => dbManager.transactions.listGstCashDeposits());
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.GST_CASH_DEPOSIT_REVERSE, (_e, depositId, reason) => dbManager.withWriteLock(() => dbManager.transactions.reverseGstCashDeposit(depositId, reason)));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.GST_CASH_BALANCE, () => dbManager.transactions.getGstCashLedgerBalance());
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.RCM_OFFSET, (_e, input) => dbManager.withWriteLock(() => dbManager.transactions.offsetRcmLiability(input)));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.GST_RETURN_PREPARE, (_e, input, savePreparation) => dbManager.withWriteLock(() => dbManager.gstReports.prepareReturns(input, savePreparation ?? true)));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.GST_RETURN_LIST, () => dbManager.gstReports.listPreparations());
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.GST_RETURN_EXPORT_JSON, (_e, input) => dbManager.withWriteLock(() => dbManager.gstReports.exportGstr1PortalJson(input)));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.GST_RETURN_LOCK_PERIOD, (_e, periodKey, notes) => dbManager.withWriteLock(() => dbManager.gstReports.lockPeriod(periodKey, notes)));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.GST2B_PREVIEW, (_e, params) => dbManager.gstr2b.previewGstr2bJson(params));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.GST2B_IMPORT, (_e, params) => dbManager.withWriteLock(() => dbManager.gstr2b.importGstr2bJson(params)));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.GST2B_GET_SUMMARY, (_e, periodKey) => dbManager.gstr2b.getGstr2bSummary(periodKey));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.GST2B_CONFIRM_MATCH, (_e, reconId, purchaseTxnId) => dbManager.withWriteLock(() => dbManager.gstr2b.confirmGstr2bMatch(reconId, purchaseTxnId)));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.GST2B_SET_ELIGIBILITY, (_e, params) => dbManager.withWriteLock(() => dbManager.gstr2b.setEligibilityDecision(params)));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.GST2B_RECORD_CLAIM, (_e, params) => dbManager.withWriteLock(() => dbManager.gstr2b.recordItcClaim(params)));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.GST2B_LIST_CLAIMS, (_e, reconId) => dbManager.gstr2b.listItcClaims(reconId));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.GST2B_ITC_ACCOUNTING_RECON, (_e, periodKey) => dbManager.gstr2b.getItcAccountingReconciliation(periodKey));
     // Settings
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.SETTINGS_GET, () => dbManager.getSettings());
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.SETTINGS_SAVE, (_e, input) => dbManager.withWriteLock(() => dbManager.saveSettings(input)));

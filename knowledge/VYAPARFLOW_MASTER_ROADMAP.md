@@ -463,3 +463,133 @@ Reuse existing tables in [electron/db/schema.ts](file:///C:/Projects/billing/ele
 - **UI & Documentation (`ItemsView.tsx`, `TransactionsView.tsx`, `InvoicePrintModal.tsx`, `knowledge/gst/GST_TRANSACTION_COMPLIANCE.md`):**
   - Added Cess configuration in `ItemsView`, Credit/Debit Notes, RCM rules + `Settle RCM` modal, and Export/SEZ metadata in `TransactionsView`, plus `CREDIT NOTE` / `DEBIT NOTE`, `REVERSE CHARGE (RCM)`, `Compensation Cess`, and Export/Shipping Bill display in `InvoicePrintModal`.
 - **Verification:** `npm run typecheck` (`0`), `npm test` (`44/44` passing including `tests/phase8_3_2.test.cjs` and all 13 reconciliation diagnostics), `npm run build` (`0`), plus live Electron CDP inspection (`list_electron_targets`, `inspect_electron_page` on `http://127.0.0.1:9223`).
+
+
+### Phase 8.3.2.1: GST Transaction Compliance Audit and Hardening (`Implemented & Verified`)
+- **Audit Fixes Implemented:**
+  - **Credit/Debit Notes (`schema.ts` v12, `transactionsDal.ts`, `TransactionsView.tsx`):** Added `credit_note_tax_mode` (`gst_tax_adjust` vs `commercial_no_tax`) and `original_txn_id` foreign-key linking; blocked tax amounts on commercial credit notes, blocked notes against `draft`/`cancelled` documents, enforced cumulative over-credit prevention across multiple notes, and defaulted `affect_inventory` to `false` for notes.
+  - **RCM ITC Timing (`transactionsDal.ts`):** `RCM ITC Clearing` (`1320`) now holds pending eligible ITC until `settleRcmLiability()` records cash/bank payment, releasing `Input GST Credit` / `Input Cess Credit` proportionally upon settlement.
+  - **Export of Services (`shared/gst.ts`, `TransactionsView.tsx`):** Strengthened `validateExportSupply()` to validate `exchangeRate > 0` and `notDistinctPerson` (Sec. 2(6)(v) IGST Act), plus added `lut_bond_ref`.
+  - **GST Compliance Diagnostics (`reportsDal.ts`):** Added `getGstComplianceDiagnostics()` with 6 dedicated GST compliance checks (`rcm_liability_settlements`, `rcm_itc_clearing`, `cess_payable_ledger`, `input_cess_credit`, `linked_note_balances`, `export_lut_tax`).
+- **Verification:** `tests/phase8_3_2_1.test.cjs` added (`45/45` automated tests, `npm run typecheck`, `npm run build`, and live Electron CDP inspection).
+
+
+### Phase 8.3.2.2: GST Legal Amendments and RCM Settlement Integrity (`Implemented & Verified`)
+- **RCM Supplier vs Government Payment Separation (`schema.ts` v13, `transactionsDal.ts`, `TransactionsView.tsx`):**
+  - Enforced Cash/Bank-only funding for `settleRcmLiability()` (blocking ITC utilization per Sec. 49(4)), tracked per-tax-head settled amounts (`cgst_paise`, `sgst_paise`, `utgst_paise`, `igst_paise`, `cess_paise`), prevented duplicate challan references, and added `listRcmSettlements()` + `reverseRcmSettlement()`.
+- **Date-Aware Section 34 Rules (`shared/gst.ts`, `schema.ts` v13, `transactionsDal.ts`, `TransactionsView.tsx`):**
+  - Implemented `evaluateSection34Eligibility()` covering `PRE_2025_10_01`, `FA2025_2025_10_01` (w.e.f. 01-Oct-2025 recipient ITC reversal / incidence-of-tax proviso), and `FA2026_2026_11_01` (w.e.f. 01-Nov-2026 `post_sale_discount` u/s 15(3)(b)), persisting rule version, eligibility, and reversal reference.
+- **Credit Note Cumulative Limits & Diagnostics (`transactionsDal.ts`, `reportsDal.ts`):**
+  - Validated cumulative linked credit notes independently against original taxable value, GST, Cess, and total; expanded `getGstComplianceDiagnostics()` to 8 read-only checks.
+- **Verification:** `tests/phase8_3_2_2.test.cjs` added (`46/46` automated tests, `npm run typecheck`, `npm run build`).
+
+
+### Phase 8.3.2.3: GST Electronic Cash Ledger and RCM Liability Settlement (`Implemented & Verified`)
+- **Schema v14 & Chart of Accounts (`electron/db/schema.ts`):** Added `1330 GST Electronic Cash Ledger`, `gst_cash_ledger_deposits` (tracking PMT-06 challan, CIN, tax period, and per-head amounts with duplicate-challan/CIN unique indexes), and `tax_period` / `offset_type` on `rcm_settlements`.
+- **Three-Step Workflow (`transactionsDal.ts`, `registerHandlers.ts`, `preload.ts`, `shared/types.ts`):**
+  - `depositGstCashLedger()`: `Dr GST Electronic Cash Ledger (1330) / Cr Cash or Bank` without touching RCM payable or ITC.
+  - `offsetRcmLiability()`: validates per-head Electronic Cash Ledger balances (`CGST`, `SGST`, `UTGST`, `IGST`, `Cess`), posts `Dr RCM GST Payable (2320) / Cr GST Electronic Cash Ledger (1330)`, and releases eligible ITC proportionally from `RCM ITC Clearing (1320)` upon actual discharge (Sec. 16(2)(c) & Sec. 49(4)).
+  - `reverseGstCashDeposit()` (blocked if utilized) & `reverseRcmSettlement()` (reverses both offset and ITC release).
+- **Diagnostics & Tests (`reportsDal.ts`, `tests/phase8_3_2_3.test.cjs`):** Added `gst_cash_ledger_balance` and `gst_cash_ledger_heads` (10 total GST compliance diagnostics) and 15-scenario regression test (`47/47` automated tests passing).
+
+
+### Phase 8.3.3: GST Reporting and Return Preparation (`Implemented & Verified`)
+- **Schema v15 & Return Persistence (`electron/db/schema.ts`, `shared/gstReports.ts`):** Added `gst_return_preparations` and `gst_period_locks` tables, plus typed monthly/quarterly (`QRMP`) period resolution and return bundle models.
+- **GST Reporting Engine (`electron/db/gstReportsDal.ts`, `database.ts`, `registerHandlers.ts`, `preload.ts`):**
+  - Implemented GSTR-1 (`b2b`, `b2cl` > ₹1L, `b2cs`, `exp`, `cdnr`, `cdnur`, `commercial_notes`, `nil`, `hsn`, `doc_iss`), GSTR-3B (Tables 3.1, 4 with Sec. 16(2)(c) RCM offset-gated ITC, 5, and 6), Reconciliation Dashboard with transaction drill-down, and validated GSTR-1 Portal JSON export (`GST3.1.6`).
+- **UI (`src/features/gst/GstReportsView.tsx`, `src/App.tsx`):** Added `GST Returns` section with period selector, GSTR-1/GSTR-3B/Reconciliation tabs, validation issues, period lock, and JSON / CSV / Excel / Print-PDF exports.
+- **Verification:** `tests/phase8_3_3.test.cjs` added (`48/48` automated tests, `npm run typecheck`, `npm run build`).
+
+
+### Phase 8.3.3.1: GST Return Reporting Audit and Hardening (`Implemented & Verified`)
+- **Audit Fixes Implemented (`shared/gstReports.ts`, `electron/db/gstReportsDal.ts`, `src/features/gst/GstReportsView.tsx`):**
+  - Replaced unverified `GST3.1.6` claim with explicit `unverified_local_draft` status and enforced the 5 MB GST Portal JSON upload size limit.
+  - Added date-aware B2CL threshold (`> ₹2.5L` before `2024-08-01`, `> ₹1L` from `2024-08-01` per Notif. 12/2024-CT) using invoice value.
+  - Added May 2025 Table 12 HSN bifurcation (`hsn_b2b` and `hsn_b2c` for periods `>= 2025-05-01`).
+  - Marked GSTR-3B Table 4(A)(5) as `books_only_pending_2b_reconciliation` with `GSTR2B_NOT_IMPORTED` & `RCM_USER_RECORDED_UNVERIFIED` warnings, `Purchase Register vs GSTR-2B` (`missing_data`) reconciliation row, and explicit `deferred_sections`.
+- **Verification:** `tests/phase8_3_3_1.test.cjs` added (`49/49` automated tests, `npm run typecheck`, `npm run build`).
+
+
+### Phase 8.3.4: GSTR-2B Import and ITC Reconciliation (`Implemented & Verified`)
+- **Schema v16 (`electron/db/schema.ts`, `shared/gstr2b.ts`):** Added `gst2b_imports`, `gst2b_documents`, `gst2b_document_lines`, and `gst2b_reconciliation` with SHA-256 duplicate-file protection and recoverable `raw_json` storage.
+- **GSTR-2B Engine (`electron/db/gstr2bDal.ts`, `database.ts`, `registerHandlers.ts`, `preload.ts`, `gstReportsDal.ts`):**
+  - Implemented GSTR-2B JSON preview & atomic import (`b2b`, `b2ba`, `cdnr`, `cdnra`, `isd`, `isda`, `impg`, `impgsez`), integer-paise matching (`matched`, `matched_with_difference`, `missing_in_books`, `missing_in_gstr2b`, `duplicate_in_gstr2b`, `possible_match`, `amended_document`, `credit_note_mismatch`, `ineligible_itc`), manual match confirmation, Sec. 16/17(5) eligibility review with duplicate-claim prevention, and GSTR-3B Table 4 reconciliation integration.
+- **UI (`src/features/gst/GstReportsView.tsx`):** Added `GSTR-2B Import & ITC` tab with file preview, import/supersede, status filters, eligibility decision controls, and reconciliation CSV export.
+- **Verification:** `tests/phase8_3_4.test.cjs` added (`50/50` automated tests, `npm run typecheck`, `npm run build`).
+
+
+### Phase 8.3.4.1: GSTR-2B Reconciliation Completeness and GUI Validation (`Implemented & Verified`)
+- **Schema v17 & Official Section Expansion (`schema.ts`, `gstr2bDal.ts`, `shared/gstr2b.ts`):** Added `ecom`, `ecoma`, `docRejdata` (IMS rejected), `ims_status`, `portal_itc_category`, and `gst2b_itc_claims` table for partial/multi-period claims, reversals (Rule 37A), and reclaims.
+- **Matching & UI (`gstr2bDal.ts`, `GstReportsView.tsx`):** Enforced FY-scoped matching + zero tax-head mismatch tolerance, added `Confirm Match` button for `possible_match` rows, and separated Portal Available / Unavailable / IMS Rejected ITC in `GstReportsView`.
+- **Verification:** `tests/phase8_3_4_1.test.cjs` added (`51/51` automated tests, `npm run typecheck`, `npm run build`).
+
+
+### Phase 8.3.4.2: Final GSTR-2B Validation and ITC Accounting Integrity (`Implemented & Verified`)
+- **Amendment Matching & Rule 37/37A Separation (`gstr2bDal.ts`, `shared/gstr2b.ts`):** Linked `b2ba`/`cdnra`/`isda`/`ecoma` amendments via `orig_doc_number` + original FY, and separated `Rule 37` (180-day payment), `Rule 37A` (supplier GSTR-3B), and `IMS Rejection` (`supplier_filing_evidence: 'verified_in_2b' | 'requires_manual_verification'`).
+- **ITC Accounting Reconciliation & GSTR-3B Integration (`gstr2bDal.ts`, `gstReportsDal.ts`, `registerHandlers.ts`, `preload.ts`):** Added `getItcAccountingReconciliation()` reconciling Portal Available/Unavailable/IMS Rejected/Pending Review/Claimed by Period/Reversed/Reclaimed/Unclaimed ITC against `1300`/`1310` ledger balances, and wired `gst2b_itc_claims` reversals/reclaims into GSTR-3B Table `4(B)` & `4(A)(5)`.
+- **Verification:** `tests/phase8_3_4_2.test.cjs` added (`52/52` automated tests, `npm run typecheck`, `npm run build`).
+
+
+### Phase 8.3.4.3 — ITC Reporting Semantics & Reconciliation Audit (`Completed 2026-12-30`)
+- **Status:** Implemented & Automated Test Verified (`tests/phase8_3_4_3.test.cjs`).
+- **Key Changes:** Renamed `'verified_in_2b'` -> `'present_in_gstr2b'`; enforced cross-period duplicate ITC claim and permanent-reversal reclaim blocks in `Gstr2bDal.recordItcClaim()`; split GSTR-3B Table 4 into `4(B)(1)`, `4(B)(2)`, `4(D)(1)`, and `4(D)(2)` per CBIC Circular No. 170/02/2022-GST; added `ItcReconciliationBridge` in `Gstr2bDal.getItcAccountingReconciliation()` separating Book, Portal (GSTR-2B), and Return-Reported (GSTR-3B) ITC by tax head.
+
+
+### Phase 9 — Full Application Accounting Integrity Audit (`Completed 2026-12-30`)
+- **Status:** Implemented & Independent End-to-End Verified (`tests/phase9_accounting_integrity.test.cjs`).
+- **Critical/High Defects Fixed:**
+  1. `transactionsDal.ts` (`purchase`): Fixed invoice-level discount allocation across `Inventory Asset` and `Purchase Account` when a purchase contains service items (`netProd + netSvc === subtotalPaise - discountPaise`), preventing unbalanced journal batches.
+  2. `mastersDal.ts` (`saveParty`): Posted `Accounts Receivable` / `Accounts Payable` vs `Opening Balance Equity` journal entries when creating or updating party opening balances.
+  3. `reportsDal.ts` (`getPartyOutstanding`, `getReconciliationDiagnostics`): Derived `receivable_due` / `payable_due` from `1100` (`Accounts Receivable`) and `2100` (`Accounts Payable`) ledger entries so Customer/Supplier Outstanding always reconciles 1:1 with control accounts, and added `ar_ap_control_reconcile` diagnostic check #14.
+- **Open Medium Finding:** `mastersDal.ts` (`saveItem`) posts opening stock with `new Date().toISOString().slice(0, 10)` rather than an explicit opening date; backdated transactions dated prior to item creation replay before opening stock in `recomputeItemStockAndWac()`.
+
+
+### Phase 9.1 — Accounting Integrity Gap Closure (`Completed 2026-12-30`)
+- **Status:** Implemented & Automated Test Verified (`tests/phase9_1_accounting_hardening.test.cjs`).
+- **Fixes:**
+  1. `shared/types.ts` & `mastersDal.ts` (`saveItem`): Added `opening_date?: string` with strict `YYYY-MM-DD` calendar validation and local-timezone business date fallback (`localTodayYmd()`) for both `stock_movements.movement_date` and opening-stock `journal_entries.entry_date`.
+  2. `mastersDal.ts` (`saveParty`): Fixed opening-balance direction switching (`receivable <-> payable`) so the prior opening balance is reversed out of the old control account (`1100`/`2100`) and the new opening balance is posted to the new control account; validated `opening_date` and ensured zero duplicate journals on repeated or non-balance edits.
+  3. `reportsDal.ts` (`getControlAccountReconciliation`): Added per-party AR/AP mismatch detection (`party_mismatches`), unattributed ledger tracking (`unattributed_ar_ledger`, `unattributed_ap_ledger`), and explicit `ar_unexplained_difference` / `ap_unexplained_difference`.
+
+
+### Phase 9.2 — Historical COGS and Inventory Accounting Consistency (`Completed 2026-12-30`)
+- **Status:** Implemented & Automated Test Verified (`tests/phase9_2_historical_cogs.test.cjs`).
+- **Key Changes:**
+  1. `inventoryDal.ts` (`reconcileHistoricalCogsForItem`): Replays `stock_movements` chronologically, compares corrected COGS against posted `Cost of Goods Sold` (`5100`) ledger entries per posted `sale` / `sale_return`, posts balanced idempotent adjustment journals (`COGS <-> Inventory Asset`) preserving original journals, updates `transaction_items.cogs_paise`, and records `audit_logs` (`historical_cogs_adjustment`).
+  2. Triggered automatically after `transactionsDal.ts` inbound/return postings, `mastersDal.ts` opening stock adjustments, and `advancedInventoryDal.ts` stock adjustments.
+  3. `ItemsView.tsx`: Added `Opening Stock Date` input (`type="date"`) on the Stock tab, defaulting to local today and preserving existing opening movement dates on edit.
+  4. `reportsDal.ts` (`getHistoricalCogsDiagnostics`): Audits inventory valuation vs. `Inventory Asset`, recalculated vs. posted COGS, missing/duplicate COGS adjustments, and cancelled-sale reversal consistency.
+
+
+### Phase 9.3 — Purchase Return Valuation and Locked-Period COGS Adjustments (`Completed 2026-12-30`)
+- **Status:** Implemented & Automated Test Verified (`tests/phase9_3_purchase_return_period_lock.test.cjs`).
+- **Key Changes:**
+  1. `transactionsDal.ts` (`purchase_return`): Credits `Inventory Asset` (`1200`) at inventory carrying value (WAC `totalCogsPaise`) and posts any Purchase Price Variance (`netProd - carryingPaise`) to `Purchase Account` (`5000`), keeping `Inventory Asset` reconciled with WAC across equal, higher, and lower supplier return prices.
+  2. `inventoryDal.ts` (`reconcileHistoricalCogsForItem`): Explicitly rejects backdated movements that alter COGS for sales in locked accounting periods (`Locked-period COGS conflict`), rolling back the entire transaction atomically without partial stock or journal mutations.
+  3. `reportsDal.ts` (`getPurchaseReturnDiagnostics`): Reports invoice net value, carrying cost removed, PPV, missing original links, duplicate return postings, and reversal consistency.
+
+
+### Phase 10 — Real-World Application Validation (`Completed 2026-12-30`)
+- **Status:** Security hardened, backup/recovery & 50k-txn performance benchmarked (`tests/phase10_backup_and_perf.test.cjs`), report published in `knowledge/PHASE10_VALIDATION_REPORT.md`.
+- **Key Changes:**
+  1. `electron/main.ts`: Added `sandbox: true`, `webSecurity: true`, `setWindowOpenHandler` deny, and `will-navigate` origin guard (`knowledge/security/security-audit.md`, `security-remediation.md`).
+  2. `electron/db/schema.ts`: Added `idx_txn_date`, `idx_txn_items_txn`, and `idx_ledger_txn` indexes (fixing >70s GST return query bottleneck on 50k txns / 100k lines down to `6.90s`).
+  3. **Release Blockers Noted:** `electron-builder` Windows installer packaging, Authenticode code signing, and interactive Playwright GUI click-through remain open before external distribution.
+
+
+### Phase 10.7 — Release Blocker Closure (`Completed 2026-12-30`)
+- **Status:** Performance, security, interactive CDP UAT, and unsigned NSIS Windows installer (`release/VyaparFlow Setup 0.1.0.exe`) completed.
+- **Key Changes:** Added `listTransactions` SQL pagination (`1.25ms` for 50 rows on 50k txns), `InvoicePrintModal.tsx` `(null%)` tax fix, `database.ts` `db_file` path-traversal guard, `electron-builder` NSIS packaging config (`dist:win`), and interactive CDP UAT screenshots.
+- **Open Blockers:** Authenticode code signing and clean-machine NSIS install/upgrade/uninstall QA remain `Not Verified`.
+
+
+### Phase 10.8 — Release Candidate Verification (`Completed 2026-12-30`)
+- **Status:** Completed and documented in [RELEASE_CANDIDATE_REPORT.md](file:///C:/Projects/billing/knowledge/RELEASE_CANDIDATE_REPORT.md).
+- **Key Changes:** Added `TXN_LIST_PAGE` (`listTransactionsPage`) IPC & server-side pagination (`PAGE_SIZE = 100`) in `TransactionsView.tsx`, bounded `listTransactions` limits in `OrdersChallansView.tsx` and `PaymentsExpensesView.tsx`, added `tests/phase10_8_rc_verification.test.cjs` (50k-txn pagination, `atomicSaveDb` breakdown, small vs 50k invoice profiling), verified `release/win-unpacked/VyaparFlow.exe` startup/restart persistence in an isolated user-data dir, confirmed `0` prod vulnerabilities (`npm audit --omit=dev --json`), and reconciled `PHASE10_VALIDATION_REPORT.md`.
+- **Open Blockers:** Authenticode code signing and clean-machine NSIS install/upgrade/uninstall QA remain `Not Verified`.
+
+
+### Phase 10.9 — Final Release Readiness & Manual UAT (`Completed 2026-12-30`)
+- **Status:** Completed and documented in [PHASE_10_9_FINAL_RELEASE_READINESS_REPORT.md](file:///C:/Projects/billing/knowledge/PHASE_10_9_FINAL_RELEASE_READINESS_REPORT.md).
+- **Key Changes:** Resolved Phase 10.8 `fsyncMs` double-save accumulation discrepancy via 5x single-`atomicSaveDb()` profiling, added server-side `fromDate`/`toDate` + type filters and full-filtered CSV export to `TransactionsView.tsx`, verified packaged `VyaparFlow.exe` interactive workflows and restart persistence, verified isolated backup/restore + integrity/FK/TB/BS checks, and rebuilt `release/VyaparFlow Setup 0.1.0.exe` (`105,651,173` bytes).
+- **Open Blockers:** Authenticode code signing and clean-machine NSIS install/upgrade/uninstall QA remain `Not Verified`.

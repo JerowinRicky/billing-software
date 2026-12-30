@@ -392,9 +392,16 @@ export class PaymentsDal {
 
   public reconcileTransactionCache(transactionId: number): void {
     const db = this.getDb();
-    const txn = queryOne<{ id: number; total_paise: number; txn_type: string }>(
+    const txn = queryOne<{
+      id: number;
+      total_paise: number;
+      tax_paise: number;
+      cess_paise: number;
+      is_rcm: number;
+      txn_type: string;
+    }>(
       db,
-      'SELECT id, total_paise, txn_type FROM transactions WHERE id = ?',
+      'SELECT id, total_paise, tax_paise, cess_paise, is_rcm, txn_type FROM transactions WHERE id = ?',
       [transactionId]
     );
     if (!txn) return;
@@ -407,8 +414,10 @@ export class PaymentsDal {
        WHERE pa.transaction_id = ? AND p.cheque_status NOT IN ('bounced', 'reversed')`,
       [transactionId]
     );
-    const paidPaise = Math.min(txn.total_paise, alloc?.paid ?? 0);
-    const balanceDuePaise = Math.max(0, txn.total_paise - paidPaise);
+    const payableCap =
+      txn.is_rcm === 1 ? Math.max(0, txn.total_paise - txn.tax_paise - txn.cess_paise) : txn.total_paise;
+    const paidPaise = Math.min(payableCap, alloc?.paid ?? 0);
+    const balanceDuePaise = Math.max(0, payableCap - paidPaise);
     const status =
       txn.txn_type === 'estimate'
         ? 'open'

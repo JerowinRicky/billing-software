@@ -1,5 +1,19 @@
 import type {
+  GstReturnBundle,
+  GstReturnPeriodInput,
+  GstReturnPrepRecord,
+} from './gstReports';
+import type {
+  Gst2bImportRecord,
+  Gst2bItcClaimEntry,
+  Gst2bPreviewResult,
+  Gst2bReconciliationSummary,
+  ItcAccountingReconciliationReport,
+  ItcEligibilityDecision,
+} from './gstr2b';
+import type {
   CessMode,
+  CreditNoteTaxMode,
   ExportGstMode,
   ExportType,
   GstRegistrationType,
@@ -29,6 +43,7 @@ export type NavSection =
   | 'expenses'
   | 'cash_bank'
   | 'reports'
+  | 'gst_reports'
   | 'utilities'
   | 'settings';
 
@@ -196,6 +211,7 @@ export interface SaveItemInput {
   sale_discount_percent?: number;
   tax_rate_id?: number | null;
   opening_stock?: number;
+  opening_date?: string;
   opening_warehouse_id?: number | null;
   min_stock?: number;
   location?: string;
@@ -292,12 +308,20 @@ export interface CreateTransactionInput {
   pos_override_reason?: string;
   note_direction?: 'sale' | 'purchase' | '';
   note_reason?: NoteReason | '';
+  credit_note_tax_mode?: CreditNoteTaxMode;
+  original_txn_id?: number | null;
+  original_supply_fy?: string;
+  recipient_itc_reversed?: boolean;
+  itc_reversal_ref?: string;
+  tax_incidence_not_passed?: boolean;
   affect_inventory?: boolean;
   is_rcm?: boolean;
   rcm_rule_code?: string;
   rcm_itc_eligible?: boolean;
   export_type?: ExportType;
   export_gst_mode?: ExportGstMode;
+  lut_bond_ref?: string;
+  not_distinct_person?: boolean;
   shipping_bill_no?: string;
   shipping_bill_date?: string;
   export_currency?: string;
@@ -389,6 +413,16 @@ export interface Transaction {
   supply_type?: SupplyType;
   note_direction?: 'sale' | 'purchase' | '';
   note_reason?: NoteReason | '';
+  credit_note_tax_mode?: CreditNoteTaxMode;
+  original_txn_id?: number | null;
+  original_supply_fy?: string;
+  recipient_registered?: boolean;
+  recipient_itc_reversed?: boolean;
+  itc_reversal_ref?: string;
+  tax_incidence_not_passed?: boolean;
+  output_tax_adj_eligible?: boolean;
+  ineligibility_reason?: string;
+  sec34_rule_version?: string;
   affect_inventory?: boolean;
   is_rcm?: boolean;
   rcm_rule_code?: string;
@@ -396,6 +430,7 @@ export interface Transaction {
   rcm_settled_amount?: number;
   export_type?: ExportType;
   export_gst_mode?: ExportGstMode;
+  lut_bond_ref?: string;
   shipping_bill_no?: string;
   shipping_bill_date?: string;
   export_currency?: string;
@@ -1339,7 +1374,8 @@ export interface BillingApi {
   assignItemCode: () => Promise<string>;
   adjustStock: (input: AdjustStockInput) => Promise<Item>;
   getStockMovements: (itemId: number) => Promise<StockMovement[]>;
-  listTransactions: (txnTypes?: TxnType[]) => Promise<Transaction[]>;
+  listTransactions: (txnTypes?: TxnType[], opts?: { limit?: number; offset?: number; search?: string; fromDate?: string; toDate?: string }) => Promise<Transaction[]>;
+  listTransactionsPage: (txnTypes?: TxnType[], opts?: { limit?: number; offset?: number; search?: string; fromDate?: string; toDate?: string }) => Promise<{ rows: Transaction[]; total: number }>;
   getTransactionDetail: (txnId: number) => Promise<TransactionDetail>;
   getNextTxnNumber: (txnType: TxnType) => Promise<string>;
   createTransaction: (input: CreateTransactionInput) => Promise<TransactionDetail>;
@@ -1438,6 +1474,22 @@ export interface BillingApi {
   getBatchMovements: (batchId: number) => Promise<BatchMovementRow[]>;
   getWarehouseValuationReport: (warehouseId?: number) => Promise<WarehouseValuationRow[]>;
   listRcmRules: () => Promise<RcmRule[]>;
+  listRcmSettlements: (transactionId: number) => Promise<Array<{
+    id: number;
+    transaction_id: number;
+    payment_date: string;
+    account_id: number;
+    amount: number;
+    cgst_amount: number;
+    sgst_amount: number;
+    utgst_amount: number;
+    igst_amount: number;
+    cess_amount: number;
+    reference_no: string;
+    notes: string;
+    is_reversed: boolean;
+    reversal_reason: string;
+  }>>;
   settleRcmLiability: (input: {
     transaction_id: number;
     payment_date: string;
@@ -1446,4 +1498,90 @@ export interface BillingApi {
     reference_no?: string;
     notes?: string;
   }) => Promise<TransactionDetail>;
+  reverseRcmSettlement: (settlementId: number, reason: string) => Promise<TransactionDetail>;
+  depositGstCashLedger: (input: {
+    deposit_date: string;
+    account_id: number;
+    challan_no: string;
+    cin?: string;
+    tax_period?: string;
+    cgst_amount?: number;
+    sgst_amount?: number;
+    utgst_amount?: number;
+    igst_amount?: number;
+    cess_amount?: number;
+    notes?: string;
+  }) => Promise<{ id: number; total_amount: number }>;
+  listGstCashDeposits: () => Promise<Array<{
+    id: number;
+    deposit_date: string;
+    account_id: number;
+    challan_no: string;
+    cin: string;
+    tax_period: string;
+    cgst_amount: number;
+    sgst_amount: number;
+    utgst_amount: number;
+    igst_amount: number;
+    cess_amount: number;
+    total_amount: number;
+    is_reversed: boolean;
+    reversal_reason: string;
+  }>>;
+  reverseGstCashDeposit: (depositId: number, reason: string) => Promise<void>;
+  getGstCashLedgerBalance: () => Promise<{
+    cgst: number;
+    sgst: number;
+    utgst: number;
+    igst: number;
+    cess: number;
+    total: number;
+  }>;
+  offsetRcmLiability: (input: {
+    transaction_id: number;
+    offset_date: string;
+    tax_period?: string;
+    amount: number;
+    reference_no?: string;
+    notes?: string;
+  }) => Promise<TransactionDetail>;
+  prepareGstReturns: (input: GstReturnPeriodInput, savePreparation?: boolean) => Promise<GstReturnBundle>;
+  listGstReturnPreparations: () => Promise<GstReturnPrepRecord[]>;
+  exportGstr1PortalJson: (input: GstReturnPeriodInput) => Promise<{
+    schema_version: string;
+    schema_verification_status: 'unverified_local_draft';
+    byte_size: number;
+    json_string: string;
+    payload: Record<string, unknown>;
+  }>;
+  lockGstPeriod: (periodKey: string, notes?: string) => Promise<void>;
+  previewGstr2bJson: (params: { raw_json: string; expected_period_key?: string }) => Promise<Gst2bPreviewResult>;
+  importGstr2bJson: (params: {
+    raw_json: string;
+    source_filename: string;
+    expected_period_key?: string;
+    overwrite_existing?: boolean;
+  }) => Promise<{ import_record: Gst2bImportRecord; summary: Gst2bReconciliationSummary }>;
+  getGstr2bSummary: (periodKey: string) => Promise<Gst2bReconciliationSummary>;
+  confirmGstr2bMatch: (reconId: number, purchaseTxnId: number) => Promise<Gst2bReconciliationSummary>;
+  setGstr2bEligibility: (params: {
+    recon_id: number;
+    decision: ItcEligibilityDecision;
+    reason: string;
+    reviewer_note?: string;
+    claimed_in_period?: string;
+  }) => Promise<Gst2bReconciliationSummary>;
+  recordGstr2bItcClaim: (params: {
+    recon_id: number;
+    period_key: string;
+    action_type: 'claim' | 'reversal' | 'reclaim';
+    igst_amount: number;
+    cgst_amount: number;
+    sgst_amount: number;
+    cess_amount: number;
+    reason: string;
+    rule_ref?: string;
+  }) => Promise<Gst2bReconciliationSummary>;
+  listGstr2bItcClaims: (reconId: number) => Promise<Gst2bItcClaimEntry[]>;
+  getItcAccountingReconciliation: (periodKey?: string) => Promise<ItcAccountingReconciliationReport>;
 }

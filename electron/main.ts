@@ -18,7 +18,20 @@ function createMainWindow(): void {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
     },
+  });
+
+  // Block unexpected navigation and external window creation from the renderer
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    const allowedDev = process.env.VITE_DEV_SERVER_URL;
+    const isAllowedDev = Boolean(allowedDev && targetUrl.startsWith(allowedDev));
+    const isLocalDist = targetUrl.startsWith('file://');
+    if (!isAllowedDev && !isLocalDist) {
+      event.preventDefault();
+    }
   });
 
   const devServerUrl = process.env.VITE_DEV_SERVER_URL;

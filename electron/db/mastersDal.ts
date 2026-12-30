@@ -1,4 +1,5 @@
 import type { Database as SqlJsDatabase } from 'sql.js';
+import { formatLocalYmd } from '../../shared/fiscalYear';
 import { getStateByCode, validateHsnSac, type CessMode, type TaxClassification } from '../../shared/gst';
 import {
   computeCogsPaise,
@@ -146,6 +147,24 @@ function mapItemRow(r: ItemRow): Item {
   };
 }
 
+function localTodayYmd(): string {
+  const now = new Date();
+  return formatLocalYmd(now.getFullYear(), now.getMonth() + 1, now.getDate());
+}
+
+function validateYmdDate(dateStr: string, label: string): string {
+  const trimmed = dateStr.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    throw new Error(`${label} must be in YYYY-MM-DD format.`);
+  }
+  const [y, m, d] = trimmed.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() + 1 !== m || dt.getUTCDate() !== d) {
+    throw new Error(`${label} "${trimmed}" is not a valid calendar date.`);
+  }
+  return trimmed;
+}
+
 export class MastersDal {
   constructor(
     private readonly getDb: () => SqlJsDatabase,
@@ -212,7 +231,9 @@ export class MastersDal {
     const creditLimitPaise = creditLimitEnabled ? toPaise(Number(input.credit_limit ?? 0)) : 0;
     const gstType: PartyGstType = input.gst_type ?? 'unregistered';
     const shippingAddress = input.shipping_address?.trim() ?? '';
-    const openingDate = input.opening_date?.trim() ?? '';
+    const openingDate = input.opening_date?.trim()
+      ? validateYmdDate(input.opening_date, 'Opening date')
+      : '';
     const customFieldsJson = input.custom_fields_json ?? '{}';
 
     let partyId = input.id;
@@ -255,6 +276,74 @@ export class MastersDal {
             partyId,
           ]
         );
+        if (existing.balance_type !== balanceType) {
+          const obDate = openingDate || localTodayYmd();
+          const obEqAcc = this.journal.getAccountIdByName('Opening Balance Equity');
+          const arAcc = this.journal.getAccountIdByName('Accounts Receivable');
+          const apAcc = this.journal.getAccountIdByName('Accounts Payable');
+          const lines: Array<{ account_id: number; party_id?: number; debit_paise: number; credit_paise: number }> = [];
+          let netObEqCredit = 0;
+          // Reverse previous opening balance out of old control account
+          if (existing.opening_balance_paise > 0) {
+            if (existing.balance_type === 'receivable') {
+              lines.push({ account_id: arAcc, party_id: partyId, debit_paise: 0, credit_paise: existing.opening_balance_paise });
+              netObEqCredit -= existing.opening_balance_paise;
+            } else {
+              lines.push({ account_id: apAcc, party_id: partyId, debit_paise: existing.opening_balance_paise, credit_paise: 0 });
+              netObEqCredit += existing.opening_balance_paise;
+            }
+          }
+          // Post new opening balance into new control account
+          if (openingPaise > 0) {
+            if (balanceType === 'receivable') {
+              lines.push({ account_id: arAcc, party_id: partyId, debit_paise: openingPaise, credit_paise: 0 });
+              netObEqCredit += openingPaise;
+            } else {
+              lines.push({ account_id: apAcc, party_id: partyId, debit_paise: 0, credit_paise: openingPaise });
+              netObEqCredit -= openingPaise;
+            }
+          }
+          if (netObEqCredit > 0) {
+            lines.push({ account_id: obEqAcc, debit_paise: 0, credit_paise: netObEqCredit });
+          } else if (netObEqCredit < 0) {
+            lines.push({ account_id: obEqAcc, debit_paise: -netObEqCredit, credit_paise: 0 });
+          }
+          if (lines.length >= 2) {
+            this.journal.postJournalBatch({
+              entry_date: obDate,
+              source_type: 'opening_balance',
+              source_id: partyId,
+              narration: `Party Opening Balance Direction Switch: ${name}`,
+              lines,
+            });
+          }
+        } else {
+          const delta = openingPaise - existing.opening_balance_paise;
+          if (delta !== 0) {
+            const obDate = openingDate || localTodayYmd();
+            const obEqAcc = this.journal.getAccountIdByName('Opening Balance Equity');
+            const arAcc = this.journal.getAccountIdByName('Accounts Receivable');
+            const apAcc = this.journal.getAccountIdByName('Accounts Payable');
+            const signedDelta = balanceType === 'receivable' ? delta : -delta;
+            const targetAcc = balanceType === 'receivable' ? arAcc : apAcc;
+            this.journal.postJournalBatch({
+              entry_date: obDate,
+              source_type: 'opening_balance',
+              source_id: partyId,
+              narration: `Party Opening Balance Adjustment: ${name}`,
+              lines:
+                signedDelta > 0
+                  ? [
+                      { account_id: targetAcc, party_id: partyId, debit_paise: signedDelta, credit_paise: 0 },
+                      { account_id: obEqAcc, debit_paise: 0, credit_paise: signedDelta },
+                    ]
+                  : [
+                      { account_id: obEqAcc, debit_paise: -signedDelta, credit_paise: 0 },
+                      { account_id: targetAcc, party_id: partyId, debit_paise: 0, credit_paise: -signedDelta },
+                    ],
+            });
+          }
+        }
       } else {
         db.run(
           `INSERT INTO parties (
@@ -283,6 +372,35 @@ export class MastersDal {
           ]
         );
         partyId = lastInsertId(db);
+        if (openingPaise > 0) {
+          const obDate = openingDate || localTodayYmd();
+          const obEqAcc = this.journal.getAccountIdByName('Opening Balance Equity');
+          if (balanceType === 'receivable') {
+            const arAcc = this.journal.getAccountIdByName('Accounts Receivable');
+            this.journal.postJournalBatch({
+              entry_date: obDate,
+              source_type: 'opening_balance',
+              source_id: partyId,
+              narration: `Party Opening Balance (Receivable): ${name}`,
+              lines: [
+                { account_id: arAcc, party_id: partyId, debit_paise: openingPaise, credit_paise: 0 },
+                { account_id: obEqAcc, debit_paise: 0, credit_paise: openingPaise },
+              ],
+            });
+          } else {
+            const apAcc = this.journal.getAccountIdByName('Accounts Payable');
+            this.journal.postJournalBatch({
+              entry_date: obDate,
+              source_type: 'opening_balance',
+              source_id: partyId,
+              narration: `Party Opening Balance (Payable): ${name}`,
+              lines: [
+                { account_id: obEqAcc, debit_paise: openingPaise, credit_paise: 0 },
+                { account_id: apAcc, party_id: partyId, debit_paise: 0, credit_paise: openingPaise },
+              ],
+            });
+          }
+        }
       }
     });
 
@@ -428,6 +546,9 @@ export class MastersDal {
     const openingStockMilli =
       input.type === 'product' ? toMilli(Number(input.opening_stock ?? 0)) : 0;
     const minStockMilli = input.type === 'product' ? toMilli(Number(input.min_stock ?? 0)) : 0;
+    const openingDate = input.opening_date?.trim()
+      ? validateYmdDate(input.opening_date, 'Opening stock date')
+      : localTodayYmd();
 
     let itemId = input.id;
     runInTransaction(db, () => {
@@ -479,7 +600,7 @@ export class MastersDal {
             source_event_key: `opening_adj:${itemId}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`,
             qty_delta_milli: deltaOpeningMilli,
             unit_cost_micros: purchaseMicros,
-            movement_date: new Date().toISOString().slice(0, 10),
+            movement_date: openingDate,
             reason: 'Opening Stock Adjustment',
           });
 
@@ -491,7 +612,7 @@ export class MastersDal {
             const invAcc = this.journal.getAccountIdByName('Inventory Asset');
             const obEqAcc = this.journal.getAccountIdByName('Opening Balance Equity');
             this.journal.postJournalBatch({
-              entry_date: new Date().toISOString().slice(0, 10),
+              entry_date: openingDate,
               source_type: 'opening_balance',
               source_id: itemId,
               narration: `Opening Stock Adjustment: ${name}`,
@@ -507,6 +628,10 @@ export class MastersDal {
                     ],
             });
           }
+          this.inventory.reconcileHistoricalCogsForItem(itemId, {
+            movementDate: openingDate,
+            sourceEventKey: `opening_adj:${itemId}`,
+          });
         }
       } else {
         db.run(
@@ -548,7 +673,7 @@ export class MastersDal {
             source_event_key: `opening:${itemId}`,
             qty_delta_milli: openingStockMilli,
             unit_cost_micros: purchaseMicros,
-            movement_date: new Date().toISOString().slice(0, 10),
+            movement_date: openingDate,
             reason: 'Opening Stock',
           });
 
@@ -557,7 +682,7 @@ export class MastersDal {
             const invAcc = this.journal.getAccountIdByName('Inventory Asset');
             const obEqAcc = this.journal.getAccountIdByName('Opening Balance Equity');
             this.journal.postJournalBatch({
-              entry_date: new Date().toISOString().slice(0, 10),
+              entry_date: openingDate,
               source_type: 'opening_balance',
               source_id: itemId,
               narration: `Opening Stock: ${name}`,
@@ -567,6 +692,10 @@ export class MastersDal {
               ],
             });
           }
+          this.inventory.reconcileHistoricalCogsForItem(itemId, {
+            movementDate: openingDate,
+            sourceEventKey: `opening:${itemId}`,
+          });
         }
       }
     });

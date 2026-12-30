@@ -62,6 +62,17 @@ function mapTxnRow(r) {
         exchange_rate: r.exchange_rate ?? 1,
         foreign_total_amount: r.foreign_total_amount ?? 0,
         recipient_country: r.recipient_country ?? '',
+        original_txn_id: r.original_txn_id ?? null,
+        credit_note_tax_mode: r.credit_note_tax_mode ?? 'gst_tax_adjust',
+        original_supply_fy: r.original_supply_fy ?? '',
+        recipient_registered: r.recipient_registered === 1,
+        recipient_itc_reversed: r.recipient_itc_reversed === 1,
+        itc_reversal_ref: r.itc_reversal_ref ?? '',
+        tax_incidence_not_passed: r.tax_incidence_not_passed === 1,
+        output_tax_adj_eligible: r.output_tax_adj_eligible !== 0,
+        ineligibility_reason: r.ineligibility_reason ?? '',
+        sec34_rule_version: r.sec34_rule_version ?? '',
+        lut_bond_ref: r.lut_bond_ref ?? '',
         round_off: (0, money_1.fromPaise)(r.round_off_paise),
         total_amount: (0, money_1.fromPaise)(r.total_paise),
         paid_amount: (0, money_1.fromPaise)(r.paid_paise),
@@ -191,24 +202,80 @@ class TransactionsDal {
             }
         }
     }
-    listTransactions(txnTypes) {
-        const db = this.getDb();
+    buildTxnListFilter(txnTypes, opts) {
+        const where = [];
+        const params = [];
         if (txnTypes && txnTypes.length > 0) {
             const placeholders = txnTypes.map(() => '?').join(', ');
-            return (0, sqlHelpers_1.queryAll)(db, `SELECT t.*, p.name AS party_name, p.gstin AS party_gstin, p.state_code AS party_state_code,
-                w.name AS warehouse_name
-         FROM transactions t
-         LEFT JOIN parties p ON p.id = t.party_id
-         LEFT JOIN warehouses w ON w.id = t.warehouse_id
-         WHERE t.txn_type IN (${placeholders})
-         ORDER BY t.txn_date DESC, t.id DESC`, txnTypes).map(mapTxnRow);
+            where.push(`t.txn_type IN (${placeholders})`);
+            params.push(...txnTypes);
         }
+        const q = opts?.search?.trim().toLowerCase();
+        if (q) {
+            const like = `%${q}%`;
+            where.push("(LOWER(t.txn_number) LIKE ? OR LOWER(COALESCE(p.name, '')) LIKE ?)");
+            params.push(like, like);
+        }
+        const fromDate = opts?.fromDate?.trim();
+        if (fromDate) {
+            where.push('t.txn_date >= ?');
+            params.push(fromDate);
+        }
+        const toDate = opts?.toDate?.trim();
+        if (toDate) {
+            where.push('t.txn_date <= ?');
+            params.push(toDate);
+        }
+        return {
+            whereClause: where.length > 0 ? `WHERE ${where.join(' AND ')}` : '',
+            params,
+        };
+    }
+    listTransactions(txnTypes, opts) {
+        const db = this.getDb();
+        if (opts?.limit !== undefined && (!Number.isFinite(opts.limit) || opts.limit <= 0 || opts.limit > 5000)) {
+            throw new Error('Pagination limit must be between 1 and 5000.');
+        }
+        if (opts?.offset !== undefined && (!Number.isFinite(opts.offset) || opts.offset < 0)) {
+            throw new Error('Pagination offset must be non-negative.');
+        }
+        const hasLimit = typeof opts?.limit === 'number' && opts.limit > 0;
+        const limitVal = hasLimit ? Math.floor(opts.limit) : 0;
+        const offsetVal = hasLimit && typeof opts?.offset === 'number' ? Math.floor(opts.offset) : 0;
+        const limitClause = hasLimit ? ' LIMIT ? OFFSET ?' : '';
+        const limitParams = hasLimit ? [limitVal, offsetVal] : [];
+        const { whereClause, params } = this.buildTxnListFilter(txnTypes, opts);
         return (0, sqlHelpers_1.queryAll)(db, `SELECT t.*, p.name AS party_name, p.gstin AS party_gstin, p.state_code AS party_state_code,
               w.name AS warehouse_name
        FROM transactions t
        LEFT JOIN parties p ON p.id = t.party_id
        LEFT JOIN warehouses w ON w.id = t.warehouse_id
-       ORDER BY t.txn_date DESC, t.id DESC`).map(mapTxnRow);
+       ${whereClause}
+       ORDER BY t.txn_date DESC, t.id DESC${limitClause}`, [...params, ...limitParams]).map(mapTxnRow);
+    }
+    listTransactionsPage(txnTypes, opts) {
+        const db = this.getDb();
+        const limit = opts?.limit ?? 100;
+        const offset = opts?.offset ?? 0;
+        if (!Number.isFinite(limit) || limit <= 0 || limit > 5000) {
+            throw new Error('Pagination limit must be between 1 and 5000.');
+        }
+        if (!Number.isFinite(offset) || offset < 0) {
+            throw new Error('Pagination offset must be non-negative.');
+        }
+        const { whereClause, params } = this.buildTxnListFilter(txnTypes, opts);
+        const totalRow = (0, sqlHelpers_1.queryOne)(db, `SELECT COUNT(*) AS cnt
+       FROM transactions t
+       LEFT JOIN parties p ON p.id = t.party_id
+       ${whereClause}`, params);
+        const rows = this.listTransactions(txnTypes, {
+            limit,
+            offset,
+            search: opts?.search,
+            fromDate: opts?.fromDate,
+            toDate: opts?.toDate,
+        });
+        return { rows, total: totalRow?.cnt ?? 0 };
     }
     getTransactionDetail(txnId) {
         const db = this.getDb();
@@ -288,9 +355,82 @@ class TransactionsDal {
             const initialBalanceDuePaise = isOrderOrChallan || input.txn_type === 'estimate' || input.txn_type === 'proforma'
                 ? 0
                 : totalPaise;
-            const affectInventory = input.affect_inventory !== false;
+            const isNote = input.txn_type === 'credit_note' || input.txn_type === 'debit_note';
+            const affectInventory = isNote ? Boolean(input.affect_inventory) : input.affect_inventory !== false;
             const noteDirection = input.note_direction ?? '';
             const noteReason = input.note_reason ?? '';
+            const creditNoteTaxMode = input.credit_note_tax_mode ?? 'gst_tax_adjust';
+            const originalTxnId = input.original_txn_id ?? null;
+            if (input.txn_type === 'credit_note' && creditNoteTaxMode === 'commercial_no_tax' && (taxPaise > 0 || cessPaise > 0)) {
+                throw new Error('Commercial credit notes (without GST adjustment) cannot include GST or Cess tax amounts.');
+            }
+            let linkedOrigFy = '';
+            if (isNote && originalTxnId !== null) {
+                const orig = (0, sqlHelpers_1.queryOne)(db, `SELECT id, txn_type, txn_date, party_id, subtotal_paise, discount_paise, tax_paise, cess_paise, total_paise, status
+           FROM transactions WHERE id = ?`, [originalTxnId]);
+                if (!orig) {
+                    throw new Error('Original invoice/bill referenced by this note was not found.');
+                }
+                if (orig.status === 'cancelled' || orig.status === 'draft') {
+                    throw new Error(`Cannot issue a ${input.txn_type.replace('_', ' ')} against a ${orig.status} document.`);
+                }
+                if (input.party_id != null && orig.party_id != null && orig.party_id !== input.party_id) {
+                    throw new Error('Note party must match the original invoice/bill party.');
+                }
+                linkedOrigFy = (0, fiscalYear_1.getFiscalYearForDate)(orig.txn_date).fyKey;
+                if (input.txn_type === 'credit_note') {
+                    const prev = (0, sqlHelpers_1.queryOne)(db, `SELECT COALESCE(SUM(total_paise), 0) AS tot,
+                    COALESCE(SUM(subtotal_paise - discount_paise), 0) AS taxable,
+                    COALESCE(SUM(tax_paise), 0) AS tax,
+                    COALESCE(SUM(cess_paise), 0) AS cess
+             FROM transactions
+             WHERE original_txn_id = ? AND txn_type = 'credit_note' AND status != 'cancelled'`, [originalTxnId]) ?? { tot: 0, taxable: 0, tax: 0, cess: 0 };
+                    const origTaxable = Math.max(0, orig.subtotal_paise - orig.discount_paise);
+                    const noteTaxable = Math.max(0, subtotalPaise - discountPaise);
+                    if (prev.taxable + noteTaxable > origTaxable) {
+                        throw new Error(`Cumulative credit-note taxable value (${(0, money_1.fromPaise)(prev.taxable + noteTaxable)}) exceeds original taxable value (${(0, money_1.fromPaise)(origTaxable)}).`);
+                    }
+                    if (prev.tax + taxPaise > orig.tax_paise) {
+                        throw new Error(`Cumulative credit-note GST (${(0, money_1.fromPaise)(prev.tax + taxPaise)}) exceeds original GST (${(0, money_1.fromPaise)(orig.tax_paise)}).`);
+                    }
+                    if (prev.cess + cessPaise > orig.cess_paise) {
+                        throw new Error(`Cumulative credit-note Cess (${(0, money_1.fromPaise)(prev.cess + cessPaise)}) exceeds original Cess (${(0, money_1.fromPaise)(orig.cess_paise)}).`);
+                    }
+                    if (prev.tot + totalPaise > orig.total_paise) {
+                        throw new Error(`Cumulative credit notes (${(0, money_1.fromPaise)(prev.tot + totalPaise)}) exceed original document total (${(0, money_1.fromPaise)(orig.total_paise)}).`);
+                    }
+                }
+            }
+            const partyGstinRow = input.party_id
+                ? (0, sqlHelpers_1.queryOne)(db, 'SELECT gstin FROM parties WHERE id = ?', [input.party_id])
+                : undefined;
+            const recipientGstin = (partyGstinRow?.gstin || '').trim();
+            const recipientRegistered = recipientGstin.length === 15;
+            const originalSupplyFy = input.original_supply_fy?.trim() || linkedOrigFy || (0, fiscalYear_1.getFiscalYearForDate)(txnDate).fyKey;
+            const recipientItcReversed = Boolean(input.recipient_itc_reversed);
+            const itcReversalRef = input.itc_reversal_ref?.trim() ?? '';
+            const taxIncidenceNotPassed = Boolean(input.tax_incidence_not_passed);
+            let outputTaxAdjEligible = true;
+            let ineligibilityReason = '';
+            let sec34RuleVersion = '';
+            if (input.txn_type === 'credit_note' && noteDirection !== 'purchase') {
+                const evalRes = (0, gst_1.evaluateSection34Eligibility)({
+                    noteDate: txnDate,
+                    noteReason,
+                    creditNoteTaxMode,
+                    originalSupplyFy,
+                    recipientRegistered,
+                    recipientItcReversed,
+                    itcReversalRef,
+                    taxIncidenceNotPassed,
+                });
+                sec34RuleVersion = evalRes.ruleVersion;
+                outputTaxAdjEligible = evalRes.eligible;
+                ineligibilityReason = evalRes.ineligibilityReason;
+                if (creditNoteTaxMode === 'gst_tax_adjust' && !evalRes.eligible && (taxPaise > 0 || cessPaise > 0)) {
+                    throw new Error(evalRes.ineligibilityReason);
+                }
+            }
             const isRcm = Boolean(input.is_rcm);
             const rcmRuleCode = input.rcm_rule_code?.trim() ?? '';
             const rcmItcEligible = isRcm && (input.rcm_itc_eligible ?? true);
@@ -322,6 +462,9 @@ class TransactionsDal {
                     exportGstMode,
                     recipientCountry: input.recipient_country,
                     partyStateCode: posState,
+                    exportCurrency: input.export_currency,
+                    exchangeRate: input.exchange_rate,
+                    notDistinctPerson: input.not_distinct_person,
                 });
                 if (!expCheck.valid)
                     throw new Error(expCheck.error);
@@ -377,13 +520,17 @@ class TransactionsDal {
             db.run(`INSERT INTO transactions (
           txn_type, fy_key, txn_number, txn_date, due_date, payment_terms, warehouse_id, party_id,
           place_of_supply_state_code, pos_override_reason, supply_type,
-          note_direction, note_reason, affect_inventory,
+          note_direction, note_reason, credit_note_tax_mode, original_txn_id,
+          recipient_gstin, recipient_registered, original_supply_fy,
+          recipient_itc_reversed, itc_reversal_ref, tax_incidence_not_passed,
+          output_tax_adj_eligible, ineligibility_reason, sec34_rule_version,
+          affect_inventory,
           is_rcm, rcm_rule_code, rcm_itc_eligible, rcm_settled_paise,
-          export_type, export_gst_mode, shipping_bill_no, shipping_bill_date,
+          export_type, export_gst_mode, lut_bond_ref, shipping_bill_no, shipping_bill_date,
           export_currency, exchange_rate, foreign_total_amount, recipient_country,
           subtotal_paise, discount_paise, tax_paise, cgst_paise, sgst_paise, utgst_paise, igst_paise, cess_paise,
           round_off_paise, total_paise, paid_paise, balance_due_paise, status, notes, terms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`, [
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`, [
                 input.txn_type,
                 numFyKey,
                 txnNumber,
@@ -397,12 +544,24 @@ class TransactionsDal {
                 exportType ? 'inter_state' : supplyType,
                 noteDirection,
                 noteReason,
+                creditNoteTaxMode,
+                originalTxnId,
+                recipientGstin,
+                recipientRegistered ? 1 : 0,
+                originalSupplyFy,
+                recipientItcReversed ? 1 : 0,
+                itcReversalRef,
+                taxIncidenceNotPassed ? 1 : 0,
+                outputTaxAdjEligible ? 1 : 0,
+                ineligibilityReason,
+                sec34RuleVersion,
                 affectInventory ? 1 : 0,
                 isRcm ? 1 : 0,
                 rcmRuleCode,
                 rcmItcEligible ? 1 : 0,
                 exportType,
                 exportGstMode,
+                input.lut_bond_ref?.trim() ?? '',
                 input.shipping_bill_no?.trim() ?? '',
                 input.shipping_bill_date?.trim() ?? '',
                 input.export_currency?.trim() || 'INR',
@@ -731,7 +890,10 @@ class TransactionsDal {
             }
             else if (input.txn_type === 'purchase' && totalPaise > 0) {
                 const lines = [];
-                const netProd = Math.max(0, productPurchasePaise - discountPaise);
+                const prodDisc = subtotalPaise > 0 ? Math.round((discountPaise * productPurchasePaise) / subtotalPaise) : 0;
+                const svcDisc = discountPaise - prodDisc;
+                const netProd = Math.max(0, productPurchasePaise - prodDisc);
+                const netSvc = Math.max(0, servicePurchasePaise - svcDisc);
                 if (netProd > 0) {
                     lines.push({
                         account_id: this.journal.getAccountIdByName('Inventory Asset'),
@@ -740,11 +902,11 @@ class TransactionsDal {
                         credit_paise: 0,
                     });
                 }
-                if (servicePurchasePaise > 0) {
+                if (netSvc > 0) {
                     lines.push({
                         account_id: this.journal.getAccountIdByName('Purchase Account'),
                         transaction_id: txnId,
-                        debit_paise: servicePurchasePaise,
+                        debit_paise: netSvc,
                         credit_paise: 0,
                     });
                 }
@@ -793,26 +955,11 @@ class TransactionsDal {
                             entry_date: txnDate,
                             source_type: 'transaction',
                             source_id: txnId,
-                            narration: `RCM Liability: ${txnNumber} (${rcmRuleCode || 'RCM'})`,
+                            narration: `RCM Liability (ITC Pending Cash Settlement): ${txnNumber} (${rcmRuleCode || 'RCM'})`,
                             lines: [
                                 { account_id: clearingId, transaction_id: txnId, debit_paise: rcmTaxTotal, credit_paise: 0 },
                                 { account_id: rcmPayableId, transaction_id: txnId, debit_paise: 0, credit_paise: rcmTaxTotal },
                             ],
-                        });
-                        const itcLines = [];
-                        if (taxPaise > 0) {
-                            itcLines.push({ account_id: this.journal.getAccountIdByName('Input GST Credit'), transaction_id: txnId, debit_paise: taxPaise, credit_paise: 0 });
-                        }
-                        if (cessPaise > 0) {
-                            itcLines.push({ account_id: this.journal.getAccountIdByName('Input Cess Credit'), transaction_id: txnId, debit_paise: cessPaise, credit_paise: 0 });
-                        }
-                        itcLines.push({ account_id: clearingId, transaction_id: txnId, debit_paise: 0, credit_paise: rcmTaxTotal });
-                        this.journal.postJournalBatch({
-                            entry_date: txnDate,
-                            source_type: 'transaction',
-                            source_id: txnId,
-                            narration: `RCM Eligible ITC: ${txnNumber}`,
-                            lines: itcLines,
                         });
                     }
                     else {
@@ -895,6 +1042,8 @@ class TransactionsDal {
             }
             else if (input.txn_type === 'purchase_return' && totalPaise > 0) {
                 const netProd = Math.max(0, (isItcEligible ? subtotalPaise : subtotalPaise + taxPaise) - discountPaise);
+                const carryingPaise = totalCogsPaise;
+                const variancePaise = netProd - carryingPaise;
                 const lines = [
                     {
                         account_id: this.journal.getAccountIdByName('Accounts Payable'),
@@ -904,12 +1053,21 @@ class TransactionsDal {
                         credit_paise: 0,
                     },
                 ];
-                if (netProd > 0) {
+                if (carryingPaise > 0) {
                     lines.push({
                         account_id: this.journal.getAccountIdByName('Inventory Asset'),
                         transaction_id: txnId,
                         debit_paise: 0,
-                        credit_paise: netProd,
+                        credit_paise: carryingPaise,
+                    });
+                }
+                if (variancePaise !== 0) {
+                    const purAccId = this.journal.getAccountIdByName('Purchase Account');
+                    lines.push({
+                        account_id: purAccId,
+                        transaction_id: txnId,
+                        debit_paise: variancePaise < 0 ? -variancePaise : 0,
+                        credit_paise: variancePaise > 0 ? variancePaise : 0,
                     });
                 }
                 if (taxPaise > 0 && isItcEligible) {
@@ -1025,6 +1183,20 @@ class TransactionsDal {
                     totalPaise,
                     txnId,
                 ]);
+            }
+            // Reconcile historical COGS for any backdated inbound/return inventory movements
+            if (!isDraft &&
+                (input.txn_type === 'purchase' ||
+                    input.txn_type === 'purchase_return' ||
+                    input.txn_type === 'sale_return' ||
+                    input.txn_type === 'credit_note')) {
+                const itemIds = [...new Set(input.items.map((l) => l.item_id).filter((id) => Boolean(id)))];
+                for (const iid of itemIds) {
+                    this.inventory.reconcileHistoricalCogsForItem(iid, {
+                        movementDate: txnDate,
+                        sourceEventKey: `${input.txn_type}:${txnNumber}`,
+                    });
+                }
             }
             // Immediate payment / sales return refund / standalone payment_in / payment_out
             if ((input.txn_type === 'sale' || input.txn_type === 'purchase' || input.txn_type === 'sale_return') &&
@@ -1235,6 +1407,9 @@ class TransactionsDal {
         const detail = this.getTransactionDetail(txnId);
         if (detail.status === 'cancelled') {
             throw new Error('This document is already cancelled.');
+        }
+        if (detail.is_rcm && (detail.rcm_settled_amount ?? 0) > 0) {
+            throw new Error('Reverse active RCM government tax settlements before cancelling this RCM purchase.');
         }
         const activeChildCount = (0, sqlHelpers_1.queryOne)(db, `SELECT COUNT(*) AS cnt
          FROM document_links dl
@@ -1561,70 +1736,437 @@ class TransactionsDal {
             is_active: r.is_active === 1,
         }));
     }
-    settleRcmLiability(input) {
+    listRcmSettlements(transactionId) {
         const db = this.getDb();
-        const txn = (0, sqlHelpers_1.queryOne)(db, `SELECT id, txn_number, txn_type, status, is_rcm, tax_paise, cess_paise, rcm_settled_paise
+        const rows = (0, sqlHelpers_1.queryAll)(db, 'SELECT * FROM rcm_settlements WHERE transaction_id = ? ORDER BY id DESC', [transactionId]);
+        return rows.map((r) => ({
+            id: r.id,
+            transaction_id: r.transaction_id,
+            payment_date: r.payment_date,
+            account_id: r.account_id,
+            amount: (0, money_1.fromPaise)(r.amount_paise),
+            cgst_amount: (0, money_1.fromPaise)(r.cgst_paise),
+            sgst_amount: (0, money_1.fromPaise)(r.sgst_paise),
+            utgst_amount: (0, money_1.fromPaise)(r.utgst_paise),
+            igst_amount: (0, money_1.fromPaise)(r.igst_paise),
+            cess_amount: (0, money_1.fromPaise)(r.cess_paise),
+            reference_no: r.reference_no,
+            notes: r.notes,
+            is_reversed: r.is_reversed === 1,
+            reversal_reason: r.reversal_reason,
+        }));
+    }
+    getGstCashLedgerBalancePaise() {
+        const db = this.getDb();
+        const dep = (0, sqlHelpers_1.queryOne)(db, `SELECT COALESCE(SUM(cgst_paise), 0) AS cgst,
+              COALESCE(SUM(sgst_paise), 0) AS sgst,
+              COALESCE(SUM(utgst_paise), 0) AS utgst,
+              COALESCE(SUM(igst_paise), 0) AS igst,
+              COALESCE(SUM(cess_paise), 0) AS cess,
+              COALESCE(SUM(total_paise), 0) AS tot
+       FROM gst_cash_ledger_deposits
+       WHERE is_reversed = 0`) ?? { cgst: 0, sgst: 0, utgst: 0, igst: 0, cess: 0, tot: 0 };
+        const off = (0, sqlHelpers_1.queryOne)(db, `SELECT COALESCE(SUM(cgst_paise), 0) AS cgst,
+              COALESCE(SUM(sgst_paise), 0) AS sgst,
+              COALESCE(SUM(utgst_paise), 0) AS utgst,
+              COALESCE(SUM(igst_paise), 0) AS igst,
+              COALESCE(SUM(cess_paise), 0) AS cess,
+              COALESCE(SUM(amount_paise), 0) AS tot
+       FROM rcm_settlements
+       WHERE is_reversed = 0`) ?? { cgst: 0, sgst: 0, utgst: 0, igst: 0, cess: 0, tot: 0 };
+        return {
+            cgst: dep.cgst - off.cgst,
+            sgst: dep.sgst - off.sgst,
+            utgst: dep.utgst - off.utgst,
+            igst: dep.igst - off.igst,
+            cess: dep.cess - off.cess,
+            total: dep.tot - off.tot,
+        };
+    }
+    getGstCashLedgerBalance() {
+        const b = this.getGstCashLedgerBalancePaise();
+        return {
+            cgst: (0, money_1.fromPaise)(b.cgst),
+            sgst: (0, money_1.fromPaise)(b.sgst),
+            utgst: (0, money_1.fromPaise)(b.utgst),
+            igst: (0, money_1.fromPaise)(b.igst),
+            cess: (0, money_1.fromPaise)(b.cess),
+            total: (0, money_1.fromPaise)(b.total),
+        };
+    }
+    listGstCashDeposits() {
+        const db = this.getDb();
+        const rows = (0, sqlHelpers_1.queryAll)(db, 'SELECT * FROM gst_cash_ledger_deposits ORDER BY id DESC');
+        return rows.map((r) => ({
+            id: r.id,
+            deposit_date: r.deposit_date,
+            account_id: r.account_id,
+            challan_no: r.challan_no,
+            cin: r.cin,
+            tax_period: r.tax_period,
+            cgst_amount: (0, money_1.fromPaise)(r.cgst_paise),
+            sgst_amount: (0, money_1.fromPaise)(r.sgst_paise),
+            utgst_amount: (0, money_1.fromPaise)(r.utgst_paise),
+            igst_amount: (0, money_1.fromPaise)(r.igst_paise),
+            cess_amount: (0, money_1.fromPaise)(r.cess_paise),
+            total_amount: (0, money_1.fromPaise)(r.total_paise),
+            is_reversed: r.is_reversed === 1,
+            reversal_reason: r.reversal_reason,
+        }));
+    }
+    depositGstCashLedger(input) {
+        const db = this.getDb();
+        const challanNo = input.challan_no?.trim() || '';
+        if (!challanNo)
+            throw new Error('PMT-06 Challan number is required for GST Electronic Cash Ledger deposit.');
+        const cin = input.cin?.trim() || '';
+        const dupChallan = (0, sqlHelpers_1.queryOne)(db, 'SELECT id FROM gst_cash_ledger_deposits WHERE challan_no = ? AND is_reversed = 0', [challanNo]);
+        if (dupChallan)
+            throw new Error(`Duplicate challan number "${challanNo}" in GST Electronic Cash Ledger.`);
+        if (cin) {
+            const dupCin = (0, sqlHelpers_1.queryOne)(db, 'SELECT id FROM gst_cash_ledger_deposits WHERE cin = ? AND is_reversed = 0', [cin]);
+            if (dupCin)
+                throw new Error(`Duplicate CIN "${cin}" in GST Electronic Cash Ledger.`);
+        }
+        const cgstPaise = (0, money_1.toPaise)(Number(input.cgst_amount ?? 0));
+        const sgstPaise = (0, money_1.toPaise)(Number(input.sgst_amount ?? 0));
+        const utgstPaise = (0, money_1.toPaise)(Number(input.utgst_amount ?? 0));
+        const igstPaise = (0, money_1.toPaise)(Number(input.igst_amount ?? 0));
+        const cessPaise = (0, money_1.toPaise)(Number(input.cess_amount ?? 0));
+        if (cgstPaise < 0 || sgstPaise < 0 || utgstPaise < 0 || igstPaise < 0 || cessPaise < 0) {
+            throw new Error('Tax head deposit amounts cannot be negative.');
+        }
+        const totalPaise = cgstPaise + sgstPaise + utgstPaise + igstPaise + cessPaise;
+        if (totalPaise <= 0) {
+            throw new Error('Total GST Electronic Cash Ledger deposit must be greater than zero.');
+        }
+        const bankOrCashAcc = (0, sqlHelpers_1.queryOne)(db, `SELECT a.id, a.name
+       FROM accounts a
+       WHERE a.id = ? AND a.group_type = 'asset'
+         AND (a.name = 'Cash in Hand' OR EXISTS (SELECT 1 FROM bank_accounts ba WHERE ba.account_id = a.id))`, [input.account_id]);
+        if (!bankOrCashAcc) {
+            throw new Error('GST Electronic Cash Ledger deposit must be funded from Cash or an active Bank account.');
+        }
+        this.journal.assertDateNotLocked(input.deposit_date);
+        let depositId = 0;
+        (0, sqlHelpers_1.runInTransaction)(db, () => {
+            const cashLedgerId = this.journal.getAccountIdByName('GST Electronic Cash Ledger');
+            const journalId = this.journal.postJournalBatch({
+                entry_date: input.deposit_date,
+                source_type: 'transaction',
+                source_id: 0,
+                narration: `GST Cash Ledger Deposit (${challanNo}${cin ? ` / CIN ${cin}` : ''})`,
+                lines: [
+                    { account_id: cashLedgerId, debit_paise: totalPaise, credit_paise: 0 },
+                    { account_id: bankOrCashAcc.id, debit_paise: 0, credit_paise: totalPaise },
+                ],
+            });
+            db.run(`INSERT INTO gst_cash_ledger_deposits (
+           deposit_date, account_id, challan_no, cin, tax_period,
+           cgst_paise, sgst_paise, utgst_paise, igst_paise, cess_paise, total_paise,
+           notes, journal_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+                input.deposit_date,
+                bankOrCashAcc.id,
+                challanNo,
+                cin,
+                input.tax_period?.trim() || '',
+                cgstPaise,
+                sgstPaise,
+                utgstPaise,
+                igstPaise,
+                cessPaise,
+                totalPaise,
+                input.notes?.trim() || '',
+                journalId,
+            ]);
+            depositId = (0, sqlHelpers_1.lastInsertId)(db);
+            this.journal.recordAuditLog({
+                entity_type: 'gst_cash_deposit',
+                entity_id: depositId,
+                action: 'deposit',
+                reason: `Deposited ${(0, money_1.fromPaise)(totalPaise)} to GST Electronic Cash Ledger (${challanNo})`,
+                after: { challan_no: challanNo, cin, total_paise: totalPaise },
+            });
+        });
+        this.persist();
+        return { id: depositId, total_amount: (0, money_1.fromPaise)(totalPaise) };
+    }
+    reverseGstCashDeposit(depositId, reason) {
+        const db = this.getDb();
+        const dep = (0, sqlHelpers_1.queryOne)(db, 'SELECT * FROM gst_cash_ledger_deposits WHERE id = ?', [depositId]);
+        if (!dep)
+            throw new Error('GST cash ledger deposit not found.');
+        if (dep.is_reversed === 1)
+            throw new Error('GST cash ledger deposit is already reversed.');
+        const bal = this.getGstCashLedgerBalancePaise();
+        if (bal.cgst < dep.cgst_paise ||
+            bal.sgst < dep.sgst_paise ||
+            bal.utgst < dep.utgst_paise ||
+            bal.igst < dep.igst_paise ||
+            bal.cess < dep.cess_paise) {
+            throw new Error('Cannot reverse GST cash ledger deposit: funds have already been utilized by RCM liability offsets. Reverse dependent offsets first.');
+        }
+        this.journal.assertDateNotLocked(dep.deposit_date);
+        (0, sqlHelpers_1.runInTransaction)(db, () => {
+            let revJournalId = null;
+            if (dep.journal_id) {
+                revJournalId = this.journal.reverseJournal(dep.journal_id, dep.deposit_date, reason || `Reversed GST deposit ${dep.challan_no}`);
+            }
+            db.run(`UPDATE gst_cash_ledger_deposits
+         SET is_reversed = 1, reversed_at = datetime('now'), reversal_journal_id = ?, reversal_reason = ?
+         WHERE id = ?`, [revJournalId, reason || 'Reversed', dep.id]);
+            this.journal.recordAuditLog({
+                entity_type: 'gst_cash_deposit',
+                entity_id: dep.id,
+                action: 'reversal',
+                reason: reason || `Reversed GST cash ledger deposit ${dep.challan_no}`,
+                after: { challan_no: dep.challan_no, total_paise: dep.total_paise },
+            });
+        });
+        this.persist();
+    }
+    offsetRcmLiability(input) {
+        const db = this.getDb();
+        const txn = (0, sqlHelpers_1.queryOne)(db, `SELECT id, txn_number, txn_type, status, is_rcm, rcm_itc_eligible,
+              tax_paise, cgst_paise, sgst_paise, utgst_paise, igst_paise, cess_paise, rcm_settled_paise
        FROM transactions WHERE id = ?`, [input.transaction_id]);
         if (!txn)
             throw new Error('Transaction not found.');
         if (txn.status === 'cancelled' || txn.status === 'draft') {
-            throw new Error('Cannot settle RCM liability for a draft or cancelled transaction.');
+            throw new Error('Cannot offset RCM liability for a draft or cancelled transaction.');
         }
         if (txn.is_rcm !== 1) {
             throw new Error('Transaction is not marked as Reverse Charge (RCM).');
         }
         const amountPaise = (0, money_1.toPaise)(input.amount);
-        if (amountPaise <= 0) {
-            throw new Error('RCM settlement amount must be greater than zero.');
-        }
+        if (amountPaise <= 0)
+            throw new Error('RCM offset amount must be greater than zero.');
         const totalRcmLiability = txn.tax_paise + txn.cess_paise;
         const remaining = totalRcmLiability - txn.rcm_settled_paise;
         if (amountPaise > remaining) {
-            throw new Error(`RCM settlement (${(0, money_1.fromPaise)(amountPaise)}) exceeds remaining RCM liability (${(0, money_1.fromPaise)(remaining)}).`);
+            throw new Error(`RCM offset (${(0, money_1.fromPaise)(amountPaise)}) exceeds remaining RCM liability (${(0, money_1.fromPaise)(remaining)}).`);
         }
-        const bankOrCashAcc = (0, sqlHelpers_1.queryOne)(db, `SELECT id, name FROM accounts WHERE id = ? AND group_type = 'asset'`, [input.account_id]);
-        if (!bankOrCashAcc) {
-            throw new Error('Selected payment account not found or inactive.');
+        const refNo = input.reference_no?.trim() || '';
+        if (refNo) {
+            const dup = (0, sqlHelpers_1.queryOne)(db, 'SELECT id FROM rcm_settlements WHERE transaction_id = ? AND reference_no = ? AND is_reversed = 0', [txn.id, refNo]);
+            if (dup) {
+                throw new Error(`Duplicate RCM offset reference "${refNo}" for ${txn.txn_number}.`);
+            }
         }
-        this.journal.assertDateNotLocked(input.payment_date);
+        let cgstPart = totalRcmLiability > 0 ? Math.round((amountPaise * txn.cgst_paise) / totalRcmLiability) : 0;
+        let sgstPart = totalRcmLiability > 0 ? Math.round((amountPaise * txn.sgst_paise) / totalRcmLiability) : 0;
+        let utgstPart = totalRcmLiability > 0 ? Math.round((amountPaise * txn.utgst_paise) / totalRcmLiability) : 0;
+        let igstPart = totalRcmLiability > 0 ? Math.round((amountPaise * txn.igst_paise) / totalRcmLiability) : 0;
+        const cessPart = totalRcmLiability > 0 ? Math.round((amountPaise * txn.cess_paise) / totalRcmLiability) : 0;
+        const gstSum = cgstPart + sgstPart + utgstPart + igstPart;
+        const gstTarget = amountPaise - cessPart;
+        if (gstSum !== gstTarget) {
+            const diff = gstTarget - gstSum;
+            if (txn.igst_paise > 0)
+                igstPart += diff;
+            else if (txn.cgst_paise > 0)
+                cgstPart += diff;
+            else if (txn.sgst_paise > 0)
+                sgstPart += diff;
+            else if (txn.utgst_paise > 0)
+                utgstPart += diff;
+            else
+                igstPart += diff;
+        }
+        const avail = this.getGstCashLedgerBalancePaise();
+        if (avail.cgst < cgstPart) {
+            throw new Error(`Insufficient GST Electronic Cash Ledger balance for CGST (need ${(0, money_1.fromPaise)(cgstPart)}, available ${(0, money_1.fromPaise)(avail.cgst)}).`);
+        }
+        if (avail.sgst < sgstPart) {
+            throw new Error(`Insufficient GST Electronic Cash Ledger balance for SGST (need ${(0, money_1.fromPaise)(sgstPart)}, available ${(0, money_1.fromPaise)(avail.sgst)}).`);
+        }
+        if (avail.utgst < utgstPart) {
+            throw new Error(`Insufficient GST Electronic Cash Ledger balance for UTGST (need ${(0, money_1.fromPaise)(utgstPart)}, available ${(0, money_1.fromPaise)(avail.utgst)}).`);
+        }
+        if (avail.igst < igstPart) {
+            throw new Error(`Insufficient GST Electronic Cash Ledger balance for IGST (need ${(0, money_1.fromPaise)(igstPart)}, available ${(0, money_1.fromPaise)(avail.igst)}).`);
+        }
+        if (avail.cess < cessPart) {
+            throw new Error(`Insufficient GST Electronic Cash Ledger balance for Cess (need ${(0, money_1.fromPaise)(cessPart)}, available ${(0, money_1.fromPaise)(avail.cess)}).`);
+        }
+        this.journal.assertDateNotLocked(input.offset_date);
         (0, sqlHelpers_1.runInTransaction)(db, () => {
             const rcmPayableId = this.journal.getAccountIdByName('RCM GST Payable');
+            const cashLedgerId = this.journal.getAccountIdByName('GST Electronic Cash Ledger');
+            const journalLines = [
+                { account_id: rcmPayableId, transaction_id: txn.id, debit_paise: amountPaise, credit_paise: 0 },
+                { account_id: cashLedgerId, transaction_id: txn.id, debit_paise: 0, credit_paise: amountPaise },
+            ];
+            const company = this.getCompany?.();
+            const isItcCompany = (company?.gst_registration_type ?? 'regular') === 'regular';
+            if (txn.rcm_itc_eligible === 1 && isItcCompany && totalRcmLiability > 0) {
+                const clearingId = this.journal.getAccountIdByName('RCM ITC Clearing');
+                if (gstTarget > 0) {
+                    journalLines.push({
+                        account_id: this.journal.getAccountIdByName('Input GST Credit'),
+                        transaction_id: txn.id,
+                        debit_paise: gstTarget,
+                        credit_paise: 0,
+                    });
+                }
+                if (cessPart > 0) {
+                    journalLines.push({
+                        account_id: this.journal.getAccountIdByName('Input Cess Credit'),
+                        transaction_id: txn.id,
+                        debit_paise: cessPart,
+                        credit_paise: 0,
+                    });
+                }
+                journalLines.push({
+                    account_id: clearingId,
+                    transaction_id: txn.id,
+                    debit_paise: 0,
+                    credit_paise: amountPaise,
+                });
+            }
             const journalId = this.journal.postJournalBatch({
-                entry_date: input.payment_date,
+                entry_date: input.offset_date,
                 source_type: 'transaction',
                 source_id: txn.id,
-                narration: `RCM settlement for ${txn.txn_number}${input.reference_no ? ` (${input.reference_no})` : ''}`,
-                lines: [
-                    { account_id: rcmPayableId, transaction_id: txn.id, debit_paise: amountPaise, credit_paise: 0 },
-                    { account_id: bankOrCashAcc.id, transaction_id: txn.id, debit_paise: 0, credit_paise: amountPaise },
-                ],
+                narration: `RCM liability offset via GST Cash Ledger for ${txn.txn_number}${refNo ? ` (${refNo})` : ''}`,
+                lines: journalLines,
             });
-            db.run(`INSERT INTO rcm_settlements (transaction_id, payment_date, account_id, amount_paise, reference_no, notes, journal_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`, [
+            db.run(`INSERT INTO rcm_settlements (
+           transaction_id, payment_date, account_id, amount_paise,
+           cgst_paise, sgst_paise, utgst_paise, igst_paise, cess_paise,
+           reference_no, notes, journal_id, tax_period, offset_type
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'cash_ledger')`, [
                 txn.id,
-                input.payment_date,
-                bankOrCashAcc.id,
+                input.offset_date,
+                cashLedgerId,
                 amountPaise,
-                input.reference_no?.trim() || '',
+                cgstPart,
+                sgstPart,
+                utgstPart,
+                igstPart,
+                cessPart,
+                refNo,
                 input.notes?.trim() || '',
                 journalId,
+                input.tax_period?.trim() || '',
             ]);
             db.run(`UPDATE transactions SET rcm_settled_paise = rcm_settled_paise + ? WHERE id = ?`, [amountPaise, txn.id]);
             this.journal.recordAuditLog({
                 entity_type: 'transaction',
                 entity_id: txn.id,
-                action: 'rcm_settlement',
-                reason: `Settled RCM liability of ${(0, money_1.fromPaise)(amountPaise)} for ${txn.txn_number}`,
-                after: {
-                    amount_paise: amountPaise,
-                    account_id: bankOrCashAcc.id,
-                    payment_date: input.payment_date,
-                    reference_no: input.reference_no?.trim() || '',
-                },
+                action: 'rcm_offset',
+                reason: `Offset RCM liability of ${(0, money_1.fromPaise)(amountPaise)} via GST Electronic Cash Ledger for ${txn.txn_number}`,
+                after: { amount_paise: amountPaise, offset_date: input.offset_date, reference_no: refNo },
             });
         });
         this.persist();
         return this.getTransactionDetail(txn.id);
+    }
+    settleRcmLiability(input) {
+        const db = this.getDb();
+        const cashLedgerId = this.journal.getAccountIdByName('GST Electronic Cash Ledger');
+        if (input.account_id === cashLedgerId) {
+            return this.offsetRcmLiability({
+                transaction_id: input.transaction_id,
+                offset_date: input.payment_date,
+                amount: input.amount,
+                reference_no: input.reference_no,
+                notes: input.notes,
+            });
+        }
+        const txn = (0, sqlHelpers_1.queryOne)(db, `SELECT id, txn_number, tax_paise, cgst_paise, sgst_paise, utgst_paise, igst_paise, cess_paise, rcm_settled_paise
+       FROM transactions WHERE id = ?`, [input.transaction_id]);
+        if (!txn)
+            throw new Error('Transaction not found.');
+        const bankOrCashAcc = (0, sqlHelpers_1.queryOne)(db, `SELECT a.id FROM accounts a
+       WHERE a.id = ? AND a.group_type = 'asset'
+         AND (a.name = 'Cash in Hand' OR EXISTS (SELECT 1 FROM bank_accounts ba WHERE ba.account_id = a.id))`, [input.account_id]);
+        if (!bankOrCashAcc) {
+            throw new Error('RCM tax liability must be paid via Cash or an active Bank account (cannot use ITC or clearing accounts).');
+        }
+        const amountPaise = (0, money_1.toPaise)(input.amount);
+        if (amountPaise <= 0)
+            throw new Error('RCM settlement amount must be greater than zero.');
+        const totalRcmLiability = txn.tax_paise + txn.cess_paise;
+        const remaining = totalRcmLiability - txn.rcm_settled_paise;
+        if (amountPaise > remaining) {
+            throw new Error(`RCM settlement (${(0, money_1.fromPaise)(amountPaise)}) exceeds remaining RCM liability (${(0, money_1.fromPaise)(remaining)}).`);
+        }
+        const refNo = input.reference_no?.trim() || '';
+        if (refNo) {
+            const dup = (0, sqlHelpers_1.queryOne)(db, 'SELECT id FROM rcm_settlements WHERE transaction_id = ? AND reference_no = ? AND is_reversed = 0', [txn.id, refNo]);
+            if (dup) {
+                throw new Error(`Duplicate RCM government payment reference "${refNo}" for ${txn.txn_number}.`);
+            }
+        }
+        let cgstPart = totalRcmLiability > 0 ? Math.round((amountPaise * txn.cgst_paise) / totalRcmLiability) : 0;
+        let sgstPart = totalRcmLiability > 0 ? Math.round((amountPaise * txn.sgst_paise) / totalRcmLiability) : 0;
+        let utgstPart = totalRcmLiability > 0 ? Math.round((amountPaise * txn.utgst_paise) / totalRcmLiability) : 0;
+        let igstPart = totalRcmLiability > 0 ? Math.round((amountPaise * txn.igst_paise) / totalRcmLiability) : 0;
+        const cessPart = totalRcmLiability > 0 ? Math.round((amountPaise * txn.cess_paise) / totalRcmLiability) : 0;
+        const gstSum = cgstPart + sgstPart + utgstPart + igstPart;
+        const gstTarget = amountPaise - cessPart;
+        if (gstSum !== gstTarget) {
+            const diff = gstTarget - gstSum;
+            if (txn.igst_paise > 0)
+                igstPart += diff;
+            else if (txn.cgst_paise > 0)
+                cgstPart += diff;
+            else if (txn.sgst_paise > 0)
+                sgstPart += diff;
+            else if (txn.utgst_paise > 0)
+                utgstPart += diff;
+            else
+                igstPart += diff;
+        }
+        const challanNo = refNo ? `PMT06-${refNo}` : `PMT06-${txn.txn_number}-${Date.now()}`;
+        this.depositGstCashLedger({
+            deposit_date: input.payment_date,
+            account_id: input.account_id,
+            challan_no: challanNo,
+            cgst_amount: (0, money_1.fromPaise)(cgstPart),
+            sgst_amount: (0, money_1.fromPaise)(sgstPart),
+            utgst_amount: (0, money_1.fromPaise)(utgstPart),
+            igst_amount: (0, money_1.fromPaise)(igstPart),
+            cess_amount: (0, money_1.fromPaise)(cessPart),
+            notes: input.notes,
+        });
+        return this.offsetRcmLiability({
+            transaction_id: input.transaction_id,
+            offset_date: input.payment_date,
+            amount: input.amount,
+            reference_no: input.reference_no,
+            notes: input.notes,
+        });
+    }
+    reverseRcmSettlement(settlementId, reason) {
+        const db = this.getDb();
+        const s = (0, sqlHelpers_1.queryOne)(db, 'SELECT * FROM rcm_settlements WHERE id = ?', [settlementId]);
+        if (!s)
+            throw new Error('RCM settlement record not found.');
+        if (s.is_reversed === 1)
+            throw new Error('This RCM settlement is already reversed.');
+        this.journal.assertDateNotLocked(s.payment_date);
+        (0, sqlHelpers_1.runInTransaction)(db, () => {
+            let revJournalId = null;
+            if (s.journal_id) {
+                revJournalId = this.journal.reverseJournal(s.journal_id, s.payment_date, reason || `Reversed RCM settlement #${s.id}`);
+            }
+            db.run(`UPDATE rcm_settlements
+         SET is_reversed = 1, reversed_at = datetime('now'), reversal_journal_id = ?, reversal_reason = ?
+         WHERE id = ?`, [revJournalId, reason || 'Reversed', s.id]);
+            db.run(`UPDATE transactions SET rcm_settled_paise = MAX(0, rcm_settled_paise - ?) WHERE id = ?`, [s.amount_paise, s.transaction_id]);
+            this.journal.recordAuditLog({
+                entity_type: 'transaction',
+                entity_id: s.transaction_id,
+                action: 'rcm_settlement_reversal',
+                reason: reason || `Reversed RCM settlement #${s.id}`,
+                after: { settlement_id: s.id, amount_paise: s.amount_paise, reference_no: s.reference_no },
+            });
+        });
+        this.persist();
+        return this.getTransactionDetail(s.transaction_id);
     }
 }
 exports.TransactionsDal = TransactionsDal;

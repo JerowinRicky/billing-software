@@ -287,9 +287,9 @@ export class InventoryDal {
       return { stockMilli: 0, avgCostMicros: 0 };
     }
 
-    const movements = queryAll<MovementReplayRow>(
+    const movements = queryAll<MovementReplayRow & { source_event_key: string }>(
       db,
-      `SELECT id, qty_delta_milli, unit_cost_micros, movement_kind
+      `SELECT id, qty_delta_milli, unit_cost_micros, movement_kind, source_event_key
        FROM stock_movements
        WHERE item_id = ?
        ORDER BY movement_date ASC, id ASC`,
@@ -301,12 +301,14 @@ export class InventoryDal {
 
     for (const m of movements) {
       if (m.qty_delta_milli > 0) {
-        const unitCost = m.unit_cost_micros > 0 ? m.unit_cost_micros : avgCostMicros;
-        if (stockMilli <= 0) {
-          avgCostMicros = unitCost;
-        } else {
-          const totalVal = stockMilli * avgCostMicros + m.qty_delta_milli * unitCost;
-          avgCostMicros = Math.round(totalVal / (stockMilli + m.qty_delta_milli));
+        if (!m.source_event_key?.startsWith('transfer:') && !m.source_event_key?.startsWith('cancel_reversal:')) {
+          const unitCost = m.unit_cost_micros > 0 ? m.unit_cost_micros : avgCostMicros;
+          if (stockMilli <= 0) {
+            avgCostMicros = unitCost;
+          } else {
+            const totalVal = stockMilli * avgCostMicros + m.qty_delta_milli * unitCost;
+            avgCostMicros = Math.round(totalVal / (stockMilli + m.qty_delta_milli));
+          }
         }
         stockMilli += m.qty_delta_milli;
       } else if (m.qty_delta_milli < 0) {
@@ -320,6 +322,179 @@ export class InventoryDal {
       itemId,
     ]);
     return { stockMilli, avgCostMicros };
+  }
+
+  public reconcileHistoricalCogsForItem(
+    itemId: number,
+    triggerInfo?: { movementDate: string; sourceEventKey: string }
+  ): Array<{ transaction_id: number; delta_paise: number; journal_id: number }> {
+    if (!this.journal) return [];
+    const db = this.getDb();
+    const item = queryOne<ItemCostRow>(db, 'SELECT * FROM items WHERE id = ?', [itemId]);
+    if (!item || item.type !== 'product') return [];
+
+    const movements = queryAll<{
+      id: number;
+      transaction_id: number | null;
+      transaction_item_id: number | null;
+      qty_delta_milli: number;
+      unit_cost_micros: number;
+      movement_kind: string;
+      source_event_key: string;
+    }>(
+      db,
+      `SELECT id, transaction_id, transaction_item_id, qty_delta_milli, unit_cost_micros, movement_kind, source_event_key
+       FROM stock_movements
+       WHERE item_id = ?
+       ORDER BY movement_date ASC, id ASC`,
+      [itemId]
+    );
+
+    let stockMilli = 0;
+    let avgCostMicros = item.purchase_price_paise * 10_000;
+    const costByTxnItemId = new Map<number, number>();
+    const affectedTxnIds = new Set<number>();
+
+    for (const m of movements) {
+      if (m.qty_delta_milli > 0) {
+        if (!m.source_event_key?.startsWith('transfer:') && !m.source_event_key?.startsWith('cancel_reversal:')) {
+          let unitCost = m.unit_cost_micros > 0 ? m.unit_cost_micros : avgCostMicros;
+          if (m.movement_kind === 'receipt' && m.transaction_id && m.transaction_item_id) {
+            const retTxn = queryOne<{ txn_type: string; status: string }>(
+              db,
+              'SELECT txn_type, status FROM transactions WHERE id = ?',
+              [m.transaction_id]
+            );
+            if (
+              retTxn &&
+              retTxn.status !== 'draft' &&
+              retTxn.status !== 'cancelled' &&
+              (retTxn.txn_type === 'sale_return' || retTxn.txn_type === 'credit_note')
+            ) {
+              const link = queryOne<{ parent_item_id: number }>(
+                db,
+                'SELECT parent_item_id FROM document_links WHERE child_item_id = ? LIMIT 1',
+                [m.transaction_item_id]
+              );
+              if (link && costByTxnItemId.has(link.parent_item_id)) {
+                unitCost = costByTxnItemId.get(link.parent_item_id)!;
+              }
+              const retCogs = computeCogsPaise(m.qty_delta_milli, unitCost);
+              db.run('UPDATE transaction_items SET cogs_paise = ? WHERE id = ?', [retCogs, m.transaction_item_id]);
+              affectedTxnIds.add(m.transaction_id);
+            }
+          }
+          if (stockMilli <= 0) {
+            avgCostMicros = unitCost;
+          } else {
+            const totalVal = stockMilli * avgCostMicros + m.qty_delta_milli * unitCost;
+            avgCostMicros = Math.round(totalVal / (stockMilli + m.qty_delta_milli));
+          }
+        }
+        stockMilli += m.qty_delta_milli;
+      } else if (m.qty_delta_milli < 0) {
+        if (
+          m.movement_kind === 'issue' &&
+          m.transaction_id &&
+          m.transaction_item_id
+        ) {
+          const saleTxn = queryOne<{ txn_type: string; status: string }>(
+            db,
+            'SELECT txn_type, status FROM transactions WHERE id = ?',
+            [m.transaction_id]
+          );
+          if (
+            saleTxn &&
+            saleTxn.status !== 'draft' &&
+            saleTxn.status !== 'cancelled' &&
+            (saleTxn.txn_type === 'sale' || saleTxn.txn_type === 'debit_note')
+          ) {
+            const lineCogs = computeCogsPaise(-m.qty_delta_milli, avgCostMicros);
+            costByTxnItemId.set(m.transaction_item_id, avgCostMicros);
+            db.run('UPDATE transaction_items SET cogs_paise = ? WHERE id = ?', [lineCogs, m.transaction_item_id]);
+            affectedTxnIds.add(m.transaction_id);
+          }
+        }
+        stockMilli += m.qty_delta_milli;
+      }
+    }
+
+    if (affectedTxnIds.size === 0) return [];
+
+    const cogsAccId = this.journal.getAccountIdByName('Cost of Goods Sold');
+    const invAccId = this.journal.getAccountIdByName('Inventory Asset');
+    const adjustments: Array<{ transaction_id: number; delta_paise: number; journal_id: number }> = [];
+
+    for (const txnId of affectedTxnIds) {
+      const txn = queryOne<{ id: number; txn_type: string; txn_number: string; txn_date: string; status: string }>(
+        db,
+        'SELECT id, txn_type, txn_number, txn_date, status FROM transactions WHERE id = ?',
+        [txnId]
+      );
+      if (!txn || txn.status === 'draft' || txn.status === 'cancelled') continue;
+
+      const lineSum =
+        queryOne<{ s: number }>(
+          db,
+          'SELECT COALESCE(SUM(cogs_paise), 0) AS s FROM transaction_items WHERE transaction_id = ?',
+          [txnId]
+        )?.s ?? 0;
+      const isReturn = txn.txn_type === 'sale_return' || txn.txn_type === 'credit_note';
+      const expectedNetCogs = isReturn ? -lineSum : lineSum;
+
+      const postedNetCogs =
+        queryOne<{ bal: number }>(
+          db,
+          'SELECT COALESCE(SUM(debit_paise - credit_paise), 0) AS bal FROM ledger_entries WHERE account_id = ? AND transaction_id = ?',
+          [cogsAccId, txnId]
+        )?.bal ?? 0;
+
+      const delta = expectedNetCogs - postedNetCogs;
+      if (delta === 0) continue;
+
+      const lockedPeriod = queryOne<{ fy_key: string; start_date: string; end_date: string }>(
+        db,
+        "SELECT fy_key, start_date, end_date FROM accounting_periods WHERE is_locked = 1 AND start_date <= ? AND end_date >= ? LIMIT 1",
+        [txn.txn_date, txn.txn_date]
+      );
+      if (lockedPeriod) {
+        throw new Error(
+          `Locked-period COGS conflict: backdated movement (${triggerInfo?.sourceEventKey || 'inventory change'} on ${triggerInfo?.movementDate || 'unknown date'}) alters COGS for ${txn.txn_number} (${txn.txn_date}) in locked accounting period ${lockedPeriod.fy_key}.`
+        );
+      }
+
+      const jId = this.journal.postJournalBatch({
+        entry_date: txn.txn_date,
+        source_type: 'transaction',
+        source_id: txnId,
+        narration: `Historical COGS Adjustment (${txn.txn_number})`,
+        lines:
+          delta > 0
+            ? [
+                { account_id: cogsAccId, transaction_id: txnId, debit_paise: delta, credit_paise: 0 },
+                { account_id: invAccId, transaction_id: txnId, debit_paise: 0, credit_paise: delta },
+              ]
+            : [
+                { account_id: invAccId, transaction_id: txnId, debit_paise: -delta, credit_paise: 0 },
+                { account_id: cogsAccId, transaction_id: txnId, debit_paise: 0, credit_paise: -delta },
+              ],
+      });
+
+      this.journal.recordAuditLog({
+        entity_type: 'historical_cogs_adjustment',
+        entity_id: txnId,
+        action: 'adjust',
+        reason: triggerInfo
+          ? `Triggered by ${triggerInfo.sourceEventKey} on ${triggerInfo.movementDate}`
+          : 'Backdated inventory movement COGS reconciliation',
+        before: { posted_cogs_paise: postedNetCogs },
+        after: { corrected_cogs_paise: expectedNetCogs, delta_paise: delta, journal_id: jId },
+      });
+
+      adjustments.push({ transaction_id: txnId, delta_paise: delta, journal_id: jId });
+    }
+
+    return adjustments;
   }
 
   public recordMovement(input: RecordMovementInput): MovementResult {

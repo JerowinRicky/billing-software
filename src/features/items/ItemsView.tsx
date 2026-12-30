@@ -54,6 +54,10 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
   const [purchasePrice, setPurchasePrice] = useState('0');
   const [taxRateId, setTaxRateId] = useState<string>('');
   const [openingStock, setOpeningStock] = useState('0');
+  const [openingDate, setOpeningDate] = useState(() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  });
   const [minStock, setMinStock] = useState('0');
   const [location, setLocation] = useState('Main Godown');
   const [warehouseId, setWarehouseId] = useState<number>(1);
@@ -101,6 +105,8 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
     setPurchasePrice('0');
     setTaxRateId(taxRates[0] ? String(taxRates[0].id) : '');
     setOpeningStock('0');
+    const now = new Date();
+    setOpeningDate(`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`);
     setMinStock('0');
     setLocation('Main Godown');
     setWarehouseId(1);
@@ -132,6 +138,14 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
     setPurchasePrice(String(item.purchase_price));
     setTaxRateId(item.tax_rate_id ? String(item.tax_rate_id) : '');
     setOpeningStock(String(item.opening_stock));
+    const now = new Date();
+    setOpeningDate(`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`);
+    if (item.type === 'product') {
+      void window.billingApi.getStockMovements(item.id).then((mvs) => {
+        const obMv = mvs.find((m) => m.reason === 'Opening Stock');
+        if (obMv?.movement_date) setOpeningDate(obMv.movement_date);
+      });
+    }
     setMinStock(String(item.min_stock));
     setLocation(item.location || 'Main Godown');
     setTrackBatchExpiry(Boolean(item.track_batch_expiry));
@@ -183,6 +197,7 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
         sale_discount_percent: Number(saleDiscountPercent) || 0,
         tax_rate_id: taxRateId ? Number(taxRateId) : null,
         opening_stock: type === 'product' ? Number(openingStock) || 0 : 0,
+        opening_date: type === 'product' && (Number(openingStock) || 0) !== 0 ? openingDate : undefined,
         opening_warehouse_id: type === 'product' ? warehouseId : null,
         min_stock: type === 'product' ? Number(minStock) || 0 : 0,
         location: type === 'product' ? location : '',
@@ -652,6 +667,15 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
                       step="0.001"
                       value={openingStock}
                       onChange={(e) => setOpeningStock(e.target.value)}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Opening Stock Date</span>
+                    <input
+                      type="date"
+                      value={openingDate}
+                      onChange={(e) => setOpeningDate(e.target.value)}
+                      required={Number(openingStock) > 0}
                     />
                   </label>
                   <div className="field">

@@ -318,6 +318,11 @@ export class AdvancedInventoryDal {
         [mv.unitCostMicros, valuePaise, journalId, adj.id]
       );
 
+      this.inventory.reconcileHistoricalCogsForItem(adj.item_id, {
+        movementDate: adj.adjustment_date,
+        sourceEventKey: adj.adjustment_number,
+      });
+
       this.journal.recordAuditLog({
         entity_type: 'stock_adjustment',
         entity_id: adj.id,
@@ -385,6 +390,11 @@ export class AdvancedInventoryDal {
       }
 
       db.run("UPDATE stock_adjustments SET status = 'reversed' WHERE id = ?", [adj.id]);
+      this.inventory.reconcileHistoricalCogsForItem(adj.item_id, {
+        movementDate: reverseDate,
+        sourceEventKey: `rev:${adj.adjustment_number}`,
+      });
+
       this.journal.recordAuditLog({
         entity_type: 'stock_adjustment',
         entity_id: adj.id,

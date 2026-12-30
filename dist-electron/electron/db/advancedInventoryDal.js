@@ -212,6 +212,10 @@ class AdvancedInventoryDal {
             db.run(`UPDATE stock_adjustments
          SET status = 'posted', unit_cost_micros = ?, value_paise = ?, journal_id = ?
          WHERE id = ?`, [mv.unitCostMicros, valuePaise, journalId, adj.id]);
+            this.inventory.reconcileHistoricalCogsForItem(adj.item_id, {
+                movementDate: adj.adjustment_date,
+                sourceEventKey: adj.adjustment_number,
+            });
             this.journal.recordAuditLog({
                 entity_type: 'stock_adjustment',
                 entity_id: adj.id,
@@ -258,6 +262,10 @@ class AdvancedInventoryDal {
                 this.journal.reverseJournal(adj.journal_id, reverseDate, reason || `Reverse ${adj.adjustment_number}`);
             }
             db.run("UPDATE stock_adjustments SET status = 'reversed' WHERE id = ?", [adj.id]);
+            this.inventory.reconcileHistoricalCogsForItem(adj.item_id, {
+                movementDate: reverseDate,
+                sourceEventKey: `rev:${adj.adjustment_number}`,
+            });
             this.journal.recordAuditLog({
                 entity_type: 'stock_adjustment',
                 entity_id: adj.id,

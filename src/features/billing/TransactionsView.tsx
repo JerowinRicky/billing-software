@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { ArrowRightLeft, Plus, Printer, RotateCcw, Search, Trash2, X } from 'lucide-react';
+import { ArrowRightLeft, Download, Plus, Printer, RotateCcw, Search, Trash2, X } from 'lucide-react';
 import { computeDueDate } from '@shared/fiscalYear';
 import {
   calculateCessPaise,
   INDIAN_STATES,
+  type CreditNoteTaxMode,
   type ExportGstMode,
   type ExportType,
   type NoteReason,
@@ -63,6 +64,12 @@ export function TransactionsView({ mode, company, onDataChanged }: TransactionsV
   const [placeOfSupply, setPlaceOfSupply] = useState<string>('');
   const [posOverrideReason, setPosOverrideReason] = useState<string>('');
   const [search, setSearch] = useState('');
+  const [typeFilter, setTypeFilter] = useState<'all' | TxnType>('all');
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+  const [page, setPage] = useState(0);
+  const [totalTxns, setTotalTxns] = useState(0);
+  const PAGE_SIZE = 100;
   const [showCreate, setShowCreate] = useState(false);
   const [printDetail, setPrintDetail] = useState<TransactionDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -96,12 +103,18 @@ export function TransactionsView({ mode, company, onDataChanged }: TransactionsV
   const [noteDirection, setNoteDirection] = useState<'sale' | 'purchase'>('sale');
   const [noteReason, setNoteReason] = useState<NoteReason>('goods_return');
   const [affectInventory, setAffectInventory] = useState(false);
+  const [creditNoteTaxMode, setCreditNoteTaxMode] = useState<CreditNoteTaxMode>('gst_tax_adjust');
+  const [recipientItcReversed, setRecipientItcReversed] = useState(false);
+  const [itcReversalRef, setItcReversalRef] = useState('');
+  const [taxIncidenceNotPassed, setTaxIncidenceNotPassed] = useState(false);
   const [originalTxnId, setOriginalTxnId] = useState('');
   const [isRcm, setIsRcm] = useState(false);
   const [rcmRuleCode, setRcmRuleCode] = useState('');
   const [rcmItcEligible, setRcmItcEligible] = useState(true);
   const [exportType, setExportType] = useState<ExportType>('');
   const [exportGstMode, setExportGstMode] = useState<ExportGstMode>('lut_bond');
+  const [lutBondRef, setLutBondRef] = useState('');
+  const [notDistinctPerson, setNotDistinctPerson] = useState(true);
   const [shippingBillNo, setShippingBillNo] = useState('');
   const [shippingBillDate, setShippingBillDate] = useState('');
   const [exportCurrency, setExportCurrency] = useState('USD');
@@ -123,9 +136,25 @@ export function TransactionsView({ mode, company, onDataChanged }: TransactionsV
         ? ['purchase', 'purchase_return', 'credit_note', 'debit_note']
         : ['estimate'];
 
+  const activeTypes: TxnType[] = typeFilter === 'all' ? modeTypes : [typeFilter];
+
+  useEffect(() => {
+    setPage(0);
+    setTypeFilter('all');
+    setFromDate('');
+    setToDate('');
+    setSearch('');
+  }, [mode]);
+
   const loadAll = useCallback(async () => {
-    const [txnList, partyList, itemList, taxList, whList, rulesList, banks] = await Promise.all([
-      window.billingApi.listTransactions(modeTypes),
+    const [txnPage, partyList, itemList, taxList, whList, rulesList, banks] = await Promise.all([
+      window.billingApi.listTransactionsPage(activeTypes, {
+        limit: PAGE_SIZE,
+        offset: page * PAGE_SIZE,
+        search: search.trim() || undefined,
+        fromDate: fromDate || undefined,
+        toDate: toDate || undefined,
+      }),
       window.billingApi.listParties(),
       window.billingApi.listItems(),
       window.billingApi.listTaxRates(),
@@ -133,7 +162,8 @@ export function TransactionsView({ mode, company, onDataChanged }: TransactionsV
       window.billingApi.listRcmRules(),
       window.billingApi.listBankAccounts(),
     ]);
-    setTxns(txnList);
+    setTxns(txnPage.rows);
+    setTotalTxns(txnPage.total);
     setParties(partyList);
     setItems(itemList);
     setTaxRates(taxList);
@@ -144,7 +174,7 @@ export function TransactionsView({ mode, company, onDataChanged }: TransactionsV
       const def = whList.find((w) => w.is_default) ?? whList[0];
       setWarehouseId(String(def.id));
     }
-  }, [mode]);
+  }, [mode, page, search, typeFilter, fromDate, toDate]);
 
   useEffect(() => {
     void loadAll();
@@ -189,12 +219,18 @@ export function TransactionsView({ mode, company, onDataChanged }: TransactionsV
     setNoteDirection(mode === 'purchases' ? 'purchase' : 'sale');
     setNoteReason(type === 'debit_note' ? 'price_correction' : 'goods_return');
     setAffectInventory(false);
+    setCreditNoteTaxMode('gst_tax_adjust');
+    setRecipientItcReversed(false);
+    setItcReversalRef('');
+    setTaxIncidenceNotPassed(false);
     setOriginalTxnId('');
     setIsRcm(false);
     setRcmRuleCode('');
     setRcmItcEligible(true);
     setExportType('');
     setExportGstMode('lut_bond');
+    setLutBondRef('');
+    setNotDistinctPerson(true);
     setShippingBillNo('');
     setShippingBillDate('');
     setExportCurrency('USD');
@@ -323,11 +359,12 @@ export function TransactionsView({ mode, company, onDataChanged }: TransactionsV
     const isTaxableItem = !matchedItem?.tax_classification || matchedItem.tax_classification === 'taxable';
     const isTaxableCompany = company.gst_registration_type !== 'unregistered' && company.gst_registration_type !== 'composition';
     const isZeroRatedLut = txnType === 'sale' && Boolean(exportType) && exportGstMode === 'lut_bond';
+    const isCommercialCn = txnType === 'credit_note' && creditNoteTaxMode === 'commercial_no_tax';
     const taxObj = taxRates.find((t) => String(t.id) === line.tax_rate_id);
-    const taxPct = isTaxableItem && isTaxableCompany && !isZeroRatedLut ? (taxObj?.rate_percent ?? 0) : 0;
+    const taxPct = isTaxableItem && isTaxableCompany && !isZeroRatedLut && !isCommercialCn ? (taxObj?.rate_percent ?? 0) : 0;
     const taxAmt = Math.round(base * (taxPct / 100) * 100) / 100;
     const cessPaise =
-      isTaxableItem && isTaxableCompany && !isZeroRatedLut && matchedItem?.cess_mode && matchedItem.cess_mode !== 'none'
+      isTaxableItem && isTaxableCompany && !isZeroRatedLut && !isCommercialCn && matchedItem?.cess_mode && matchedItem.cess_mode !== 'none'
         ? calculateCessPaise({
             taxablePaise: toPaise(base),
             qtyMilli: Math.round(qty * 1000),
@@ -426,12 +463,25 @@ export function TransactionsView({ mode, company, onDataChanged }: TransactionsV
             : notes,
         note_direction: txnType === 'credit_note' || txnType === 'debit_note' ? noteDirection : undefined,
         note_reason: txnType === 'credit_note' || txnType === 'debit_note' ? noteReason : undefined,
+        credit_note_tax_mode: txnType === 'credit_note' ? creditNoteTaxMode : undefined,
+        recipient_itc_reversed:
+          txnType === 'credit_note' && noteDirection === 'sale' ? recipientItcReversed : undefined,
+        itc_reversal_ref:
+          txnType === 'credit_note' && noteDirection === 'sale' ? itcReversalRef.trim() : undefined,
+        tax_incidence_not_passed:
+          txnType === 'credit_note' && noteDirection === 'sale' ? taxIncidenceNotPassed : undefined,
+        original_txn_id:
+          (txnType === 'credit_note' || txnType === 'debit_note') && originalTxnId
+            ? Number(originalTxnId)
+            : null,
         affect_inventory: txnType === 'credit_note' || txnType === 'debit_note' ? affectInventory : undefined,
         is_rcm: txnType === 'purchase' ? isRcm : false,
         rcm_rule_code: txnType === 'purchase' && isRcm ? rcmRuleCode : undefined,
         rcm_itc_eligible: txnType === 'purchase' && isRcm ? rcmItcEligible : undefined,
         export_type: txnType === 'sale' ? exportType : '',
         export_gst_mode: txnType === 'sale' && exportType ? exportGstMode : undefined,
+        lut_bond_ref: txnType === 'sale' && exportType && exportGstMode === 'lut_bond' ? lutBondRef.trim() : undefined,
+        not_distinct_person: txnType === 'sale' && exportType === 'export_services' ? notDistinctPerson : undefined,
         shipping_bill_no: txnType === 'sale' && exportType ? shippingBillNo.trim() : undefined,
         shipping_bill_date: txnType === 'sale' && exportType && shippingBillDate ? shippingBillDate : undefined,
         export_currency: txnType === 'sale' && exportType ? exportCurrency.trim() || 'USD' : undefined,
@@ -474,27 +524,114 @@ export function TransactionsView({ mode, company, onDataChanged }: TransactionsV
     }
   };
 
-  const filtered = txns.filter((t) => {
-    const q = search.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      t.txn_number.toLowerCase().includes(q) ||
-      (t.party_name || '').toLowerCase().includes(q)
-    );
-  });
+  const filtered = txns;
+
+  const handleExportCsv = async () => {
+    try {
+      const allRows = await window.billingApi.listTransactions(activeTypes, {
+        search: search.trim() || undefined,
+        fromDate: fromDate || undefined,
+        toDate: toDate || undefined,
+      });
+      const esc = (v: unknown) => {
+        const s = String(v ?? '');
+        return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      };
+      const header = ['Date', 'Number', 'Type', 'Party', 'Status', 'Total', 'Paid', 'Balance Due'];
+      const lines = [
+        header.join(','),
+        ...allRows.map((r) =>
+          [
+            r.txn_date,
+            r.txn_number,
+            r.txn_type,
+            r.party_name || '',
+            r.status,
+            r.total_amount.toFixed(2),
+            r.paid_amount.toFixed(2),
+            r.balance_due.toFixed(2),
+          ]
+            .map(esc)
+            .join(',')
+        ),
+      ];
+      await window.billingApi.exportCsvFile(`${mode}-transactions`, lines.join('\r\n'));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export CSV.');
+    }
+  };
 
   return (
     <div className="card">
       <div className="toolbar">
-        <div className="toolbar-left">
+        <div className="toolbar-left" style={{ flexWrap: 'wrap', gap: 8 }}>
           <div className="search-box">
             <Search size={15} />
             <input
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(0);
+              }}
               placeholder="Search number or party..."
             />
           </div>
+          {mode !== 'estimates' && (
+            <select
+              aria-label="Transaction Type Filter"
+              value={typeFilter}
+              onChange={(e) => {
+                setTypeFilter(e.target.value as 'all' | TxnType);
+                setPage(0);
+              }}
+              style={{ padding: '6px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 13 }}
+            >
+              <option value="all">All Types</option>
+              {modeTypes.map((t) => (
+                <option key={t} value={t}>
+                  {t.replace(/_/g, ' ').toUpperCase()}
+                </option>
+              ))}
+            </select>
+          )}
+          <input
+            aria-label="From Date"
+            type="date"
+            value={fromDate}
+            onChange={(e) => {
+              setFromDate(e.target.value);
+              setPage(0);
+            }}
+            style={{ padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 13 }}
+          />
+          <input
+            aria-label="To Date"
+            type="date"
+            value={toDate}
+            onChange={(e) => {
+              setToDate(e.target.value);
+              setPage(0);
+            }}
+            style={{ padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 13 }}
+          />
+          {(search || typeFilter !== 'all' || fromDate || toDate) && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setSearch('');
+                setTypeFilter('all');
+                setFromDate('');
+                setToDate('');
+                setPage(0);
+              }}
+            >
+              Reset
+            </button>
+          )}
+          <button type="button" className="btn" onClick={() => void handleExportCsv()}>
+            <Download size={15} /> Export CSV
+          </button>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           {mode === 'sales' && (
@@ -647,6 +784,29 @@ export function TransactionsView({ mode, company, onDataChanged }: TransactionsV
             )}
           </tbody>
         </table>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 14px', borderTop: '1px solid #e2e8f0', fontSize: 13 }}>
+          <span>
+            Showing {txns.length === 0 ? 0 : page * PAGE_SIZE + 1}–{page * PAGE_SIZE + txns.length} of {totalTxns}
+          </span>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              type="button"
+              className="btn"
+              disabled={page === 0}
+              onClick={() => setPage((p) => Math.max(0, p - 1))}
+            >
+              Prev
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={(page + 1) * PAGE_SIZE >= totalTxns}
+              onClick={() => setPage((p) => p + 1)}
+            >
+              Next
+            </button>
+          </div>
+        </div>
       </div>
 
       {showCreate && (
@@ -727,6 +887,7 @@ export function TransactionsView({ mode, company, onDataChanged }: TransactionsV
                       <option value="price_correction">Price / Rate Correction</option>
                       <option value="qty_correction">Quantity Shortage / Correction</option>
                       <option value="tax_adjustment">Tax Adjustment</option>
+                      <option value="post_sale_discount">Post-Sale Discount (Sec. 15(3)(b))</option>
                       <option value="other">Other</option>
                     </select>
                   </label>
@@ -759,6 +920,55 @@ export function TransactionsView({ mode, company, onDataChanged }: TransactionsV
                       Adjust Inventory Stock
                     </span>
                   </label>
+                  {txnType === 'credit_note' && (
+                    <>
+                      <label className="field">
+                        <span>GST Tax Adjustment (Sec. 34)</span>
+                        <select
+                          className="select-input"
+                          value={creditNoteTaxMode}
+                          onChange={(e) => setCreditNoteTaxMode(e.target.value as CreditNoteTaxMode)}
+                        >
+                          <option value="gst_tax_adjust">GST Credit Note (Adjusts GST Liability)</option>
+                          <option value="commercial_no_tax">Commercial Credit Note (No GST Adjustment)</option>
+                        </select>
+                      </label>
+                      {noteDirection === 'sale' && creditNoteTaxMode === 'gst_tax_adjust' && (
+                        <>
+                          <label className="field" style={{ justifyContent: 'center' }}>
+                            <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <input
+                                type="checkbox"
+                                checked={recipientItcReversed}
+                                onChange={(e) => setRecipientItcReversed(e.target.checked)}
+                              />
+                              Registered Recipient ITC Reversed (Sec. 34(2))
+                            </span>
+                          </label>
+                          {recipientItcReversed && (
+                            <label className="field">
+                              <span>Recipient ITC Reversal Ref / IMS</span>
+                              <input
+                                value={itcReversalRef}
+                                onChange={(e) => setItcReversalRef(e.target.value)}
+                                placeholder="e.g. IMS-ACK-2026-01"
+                              />
+                            </label>
+                          )}
+                          <label className="field" style={{ justifyContent: 'center' }}>
+                            <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <input
+                                type="checkbox"
+                                checked={taxIncidenceNotPassed}
+                                onChange={(e) => setTaxIncidenceNotPassed(e.target.checked)}
+                              />
+                              Tax Incidence Not Passed On (Unregistered)
+                            </span>
+                          </label>
+                        </>
+                      )}
+                    </>
+                  )}
                 </div>
               )}
               {txnType === 'purchase' && (
@@ -872,6 +1082,28 @@ export function TransactionsView({ mode, company, onDataChanged }: TransactionsV
                           placeholder="e.g. United States"
                         />
                       </label>
+                      {exportGstMode === 'lut_bond' && (
+                        <label className="field">
+                          <span>LUT / Bond ARN Reference</span>
+                          <input
+                            value={lutBondRef}
+                            onChange={(e) => setLutBondRef(e.target.value)}
+                            placeholder="e.g. AD290326000123A"
+                          />
+                        </label>
+                      )}
+                      {exportType === 'export_services' && (
+                        <label className="field" style={{ justifyContent: 'center' }}>
+                          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <input
+                              type="checkbox"
+                              checked={notDistinctPerson}
+                              onChange={(e) => setNotDistinctPerson(e.target.checked)}
+                            />
+                            Not Distinct Persons (Sec. 2(6)(v))
+                          </span>
+                        </label>
+                      )}
                     </>
                   )}
                 </div>
@@ -1462,7 +1694,7 @@ export function TransactionsView({ mode, company, onDataChanged }: TransactionsV
         <div className="modal-backdrop" onClick={() => setRcmSettleTxn(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <strong>Settle RCM Liability — {rcmSettleTxn.txn_number}</strong>
+              <strong>Government RCM Tax Payment (Cash/Bank — Sec. 49(4)) — {rcmSettleTxn.txn_number}</strong>
               <button className="btn" onClick={() => setRcmSettleTxn(null)}>
                 <X size={16} />
               </button>

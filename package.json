@@ -9,9 +9,36 @@
     "build:electron": "tsc -p tsconfig.electron.json",
     "build": "npm run build:renderer && npm run build:electron",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
-    "test": "npm run build:electron && node --test tests/phase5a.test.cjs tests/phase5b.test.cjs tests/phase5c.test.cjs tests/phase6_1.test.cjs tests/phase6_2.test.cjs tests/phase6_3.test.cjs tests/phase6_4.test.cjs tests/phase6_5.test.cjs tests/phase6_6.test.cjs tests/phase6_7.test.cjs tests/phase6_8.test.cjs tests/phase7_1.test.cjs tests/phase7_1_1.test.cjs tests/phase7_1_2.test.cjs tests/phase7_2.test.cjs tests/phase7_3.test.cjs tests/phase7_4.test.cjs tests/phase7_5.test.cjs tests/phase8_0.test.cjs tests/phase8_1.test.cjs tests/phase8_1_1.test.cjs tests/phase8_2.test.cjs tests/phase8_2_1.test.cjs tests/phase8_2_2.test.cjs tests/phase8_3_1.test.cjs tests/phase8_3_1_1.test.cjs tests/phase8_3_2.test.cjs",
+    "test": "npm run build:electron && node --test tests/phase5a.test.cjs tests/phase5b.test.cjs tests/phase5c.test.cjs tests/phase6_1.test.cjs tests/phase6_2.test.cjs tests/phase6_3.test.cjs tests/phase6_4.test.cjs tests/phase6_5.test.cjs tests/phase6_6.test.cjs tests/phase6_7.test.cjs tests/phase6_8.test.cjs tests/phase7_1.test.cjs tests/phase7_1_1.test.cjs tests/phase7_1_2.test.cjs tests/phase7_2.test.cjs tests/phase7_3.test.cjs tests/phase7_4.test.cjs tests/phase7_5.test.cjs tests/phase8_0.test.cjs tests/phase8_1.test.cjs tests/phase8_1_1.test.cjs tests/phase8_2.test.cjs tests/phase8_2_1.test.cjs tests/phase8_2_2.test.cjs tests/phase8_3_1.test.cjs tests/phase8_3_1_1.test.cjs tests/phase8_3_2.test.cjs tests/phase8_3_2_1.test.cjs tests/phase8_3_2_2.test.cjs tests/phase8_3_2_3.test.cjs tests/phase8_3_3.test.cjs tests/phase8_3_3_1.test.cjs tests/phase8_3_4.test.cjs tests/phase8_3_4_1.test.cjs tests/phase8_3_4_2.test.cjs tests/phase8_3_4_3.test.cjs tests/phase9_accounting_integrity.test.cjs tests/phase9_1_accounting_hardening.test.cjs tests/phase9_2_historical_cogs.test.cjs tests/phase9_3_purchase_return_period_lock.test.cjs tests/phase10_backup_and_perf.test.cjs tests/phase10_8_rc_verification.test.cjs tests/phase10_9_release_readiness.test.cjs",
     "rebuild:native": "electron-rebuild -f -w better-sqlite3",
-    "start": "npm run build && node scripts/launch-electron.js"
+    "start": "npm run build && node scripts/launch-electron.js",
+    "dist:win": "npm run build && electron-builder --win --x64"
+  },
+  "build": {
+    "appId": "com.vyaparflow.desktop",
+    "productName": "VyaparFlow",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ],
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true
+    }
   },
   "dependencies": {
     "@types/qrcode": "^1.5.6",
@@ -28,6 +55,7 @@
     "@types/sql.js": "^1.4.9",
     "@vitejs/plugin-react": "^4.3.4",
     "electron": "^35.0.0",
+    "electron-builder": "^26.18.0",
     "typescript": "^5.7.3",
     "vite": "^6.1.0"
   }

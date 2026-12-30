@@ -271,15 +271,16 @@ class PaymentsDal {
     }
     reconcileTransactionCache(transactionId) {
         const db = this.getDb();
-        const txn = (0, sqlHelpers_1.queryOne)(db, 'SELECT id, total_paise, txn_type FROM transactions WHERE id = ?', [transactionId]);
+        const txn = (0, sqlHelpers_1.queryOne)(db, 'SELECT id, total_paise, tax_paise, cess_paise, is_rcm, txn_type FROM transactions WHERE id = ?', [transactionId]);
         if (!txn)
             return;
         const alloc = (0, sqlHelpers_1.queryOne)(db, `SELECT COALESCE(SUM(pa.allocated_paise), 0) AS paid
        FROM payment_allocations pa
        JOIN payments p ON p.id = pa.payment_id
        WHERE pa.transaction_id = ? AND p.cheque_status NOT IN ('bounced', 'reversed')`, [transactionId]);
-        const paidPaise = Math.min(txn.total_paise, alloc?.paid ?? 0);
-        const balanceDuePaise = Math.max(0, txn.total_paise - paidPaise);
+        const payableCap = txn.is_rcm === 1 ? Math.max(0, txn.total_paise - txn.tax_paise - txn.cess_paise) : txn.total_paise;
+        const paidPaise = Math.min(payableCap, alloc?.paid ?? 0);
+        const balanceDuePaise = Math.max(0, payableCap - paidPaise);
         const status = txn.txn_type === 'estimate'
             ? 'open'
             : balanceDuePaise === 0

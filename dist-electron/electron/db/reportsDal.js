@@ -418,15 +418,19 @@ class ReportsDal {
         const custAdvId = (0, sqlHelpers_1.queryOne)(db, "SELECT id FROM accounts WHERE name = 'Customer Advances'")?.id;
         const suppAdvId = (0, sqlHelpers_1.queryOne)(db, "SELECT id FROM accounts WHERE name = 'Supplier Advances'")?.id;
         const parties = (0, sqlHelpers_1.queryAll)(db, filter?.partyId
-            ? 'SELECT id, name, type FROM parties WHERE id = ? ORDER BY name COLLATE NOCASE ASC'
-            : 'SELECT id, name, type FROM parties ORDER BY name COLLATE NOCASE ASC', filter?.partyId ? [filter.partyId] : []);
+            ? 'SELECT id, name, type, opening_balance_paise, balance_type FROM parties WHERE id = ? ORDER BY name COLLATE NOCASE ASC'
+            : 'SELECT id, name, type, opening_balance_paise, balance_type FROM parties ORDER BY name COLLATE NOCASE ASC', filter?.partyId ? [filter.partyId] : []);
         return parties.map((p) => {
-            const recPaise = (0, sqlHelpers_1.queryOne)(db, `SELECT COALESCE(SUM(balance_due_paise), 0) AS bal
+            const txnRec = (0, sqlHelpers_1.queryOne)(db, `SELECT COALESCE(SUM(balance_due_paise), 0) AS bal
            FROM transactions
            WHERE party_id = ? AND txn_type = 'sale' AND status NOT IN ('draft', 'cancelled')`, [p.id])?.bal ?? 0;
-            const payPaise = (0, sqlHelpers_1.queryOne)(db, `SELECT COALESCE(SUM(balance_due_paise), 0) AS bal
+            const obRec = p.balance_type === 'receivable' ? p.opening_balance_paise : 0;
+            const recPaise = txnRec + obRec;
+            const txnPay = (0, sqlHelpers_1.queryOne)(db, `SELECT COALESCE(SUM(balance_due_paise), 0) AS bal
            FROM transactions
            WHERE party_id = ? AND txn_type = 'purchase' AND status NOT IN ('draft', 'cancelled')`, [p.id])?.bal ?? 0;
+            const obPay = p.balance_type === 'payable' ? p.opening_balance_paise : 0;
+            const payPaise = txnPay + obPay;
             const custAdvPaise = custAdvId
                 ? Math.max(0, (0, sqlHelpers_1.queryOne)(db, 'SELECT COALESCE(SUM(credit_paise - debit_paise), 0) AS bal FROM ledger_entries WHERE account_id = ? AND party_id = ?', [custAdvId, p.id])?.bal ?? 0)
                 : 0;
@@ -1331,6 +1335,362 @@ class ReportsDal {
             overall_status: hasFailed ? 'failed' : hasWarn ? 'warning' : 'passed',
             checked_at: new Date().toISOString(),
             checks,
+        };
+    }
+    getGstComplianceDiagnostics() {
+        const db = this.getDb();
+        const checks = [];
+        const getBalPaise = (code) => {
+            const r = (0, sqlHelpers_1.queryOne)(db, `SELECT a.normal_balance,
+                COALESCE(SUM(le.debit_paise), 0) AS dr,
+                COALESCE(SUM(le.credit_paise), 0) AS cr
+         FROM accounts a
+         LEFT JOIN ledger_entries le ON le.account_id = a.id
+         WHERE a.code = ?
+         GROUP BY a.id`, [code]);
+            if (!r)
+                return 0;
+            return r.normal_balance === 'debit' ? r.dr - r.cr : r.cr - r.dr;
+        };
+        // 1. RCM liability vs settlements
+        const rcmExpected = (0, sqlHelpers_1.queryOne)(db, `SELECT COALESCE(SUM(tax_paise + cess_paise - rcm_settled_paise), 0) AS s
+         FROM transactions
+         WHERE is_rcm = 1 AND status NOT IN ('draft', 'cancelled')`)?.s ?? 0;
+        const rcmLedger = getBalPaise('2320');
+        checks.push({
+            id: 'rcm_liability_settlements',
+            title: 'RCM GST Payable vs Unsettled RCM Liabilities',
+            status: rcmLedger === rcmExpected ? 'passed' : 'failed',
+            summary: `RCM GST Payable ledger (${rcmLedger / 100}) vs unsettled RCM bills (${rcmExpected / 100}).`,
+            affected_ids: [],
+        });
+        // 2. RCM ITC Clearing balance
+        const rcmClearingExpected = (0, sqlHelpers_1.queryOne)(db, `SELECT COALESCE(SUM(tax_paise + cess_paise - rcm_settled_paise), 0) AS s
+         FROM transactions
+         WHERE is_rcm = 1 AND rcm_itc_eligible = 1 AND status NOT IN ('draft', 'cancelled')`)?.s ?? 0;
+        const rcmClearingLedger = getBalPaise('1320');
+        checks.push({
+            id: 'rcm_itc_clearing',
+            title: 'RCM ITC Clearing vs Pending Eligible RCM ITC',
+            status: rcmClearingLedger === rcmClearingExpected ? 'passed' : 'failed',
+            summary: `RCM ITC Clearing ledger (${rcmClearingLedger / 100}) vs pending eligible RCM ITC (${rcmClearingExpected / 100}).`,
+            affected_ids: [],
+        });
+        // 3. Output Cess Payable vs ledger
+        const outCessLedger = getBalPaise('2310');
+        checks.push({
+            id: 'cess_payable_ledger',
+            title: 'Output Cess Payable Ledger Integrity',
+            status: outCessLedger >= 0 ? 'passed' : 'failed',
+            summary: `Output Cess Payable balance: ${outCessLedger / 100}.`,
+            affected_ids: [],
+        });
+        // 4. Input Cess Credit isolation (never offset against non-cess GST liabilities)
+        const inCessLedger = getBalPaise('1310');
+        const crossCessGst = (0, sqlHelpers_1.queryAll)(db, `SELECT le1.journal_id
+       FROM ledger_entries le1
+       JOIN accounts a1 ON a1.id = le1.account_id AND a1.code = '1310'
+       JOIN ledger_entries le2 ON le2.journal_id = le1.journal_id
+       JOIN accounts a2 ON a2.id = le2.account_id AND a2.code = '2300'
+       WHERE le1.credit_paise > 0 AND le2.debit_paise > 0`);
+        checks.push({
+            id: 'input_cess_credit',
+            title: 'Input Cess Credit Isolation',
+            status: inCessLedger >= 0 && crossCessGst.length === 0 ? 'passed' : 'failed',
+            summary: crossCessGst.length === 0
+                ? `Input Cess Credit balance: ${inCessLedger / 100} (isolated from CGST/SGST/UTGST/IGST).`
+                : `${crossCessGst.length} journal(s) offset Input Cess Credit against non-cess Output GST Payable.`,
+            affected_ids: crossCessGst.map((r) => r.journal_id),
+        });
+        // 5. RCM settlement cache vs active rcm_settlements
+        const cacheMismatch = (0, sqlHelpers_1.queryAll)(db, `SELECT t.id
+       FROM transactions t
+       WHERE t.is_rcm = 1
+         AND t.rcm_settled_paise != COALESCE((
+           SELECT SUM(rs.amount_paise) FROM rcm_settlements rs
+           WHERE rs.transaction_id = t.id AND rs.is_reversed = 0
+         ), 0)`);
+        checks.push({
+            id: 'rcm_settlement_cache',
+            title: 'RCM Settlement Records vs Transaction Cache',
+            status: cacheMismatch.length === 0 ? 'passed' : 'failed',
+            summary: cacheMismatch.length === 0
+                ? 'All RCM settlement records match transaction rcm_settled_paise.'
+                : `${cacheMismatch.length} RCM transaction(s) have settlement cache mismatch.`,
+            affected_ids: cacheMismatch.map((r) => r.id),
+        });
+        // 6. RCM settlement journal & reversal integrity
+        const badSettlementJournals = (0, sqlHelpers_1.queryAll)(db, `SELECT rs.id
+       FROM rcm_settlements rs
+       LEFT JOIN journal_entries je ON je.id = rs.journal_id
+       LEFT JOIN journal_entries rev ON rev.id = rs.reversal_journal_id
+       WHERE (rs.is_reversed = 0 AND (rs.journal_id IS NULL OR je.id IS NULL))
+          OR (rs.is_reversed = 1 AND (rs.reversal_journal_id IS NULL OR rev.id IS NULL))`);
+        checks.push({
+            id: 'rcm_settlement_journals',
+            title: 'RCM Settlement & Reversal Journal Integrity',
+            status: badSettlementJournals.length === 0 ? 'passed' : 'failed',
+            summary: badSettlementJournals.length === 0
+                ? 'All RCM settlements and reversals link to valid posted journals.'
+                : `${badSettlementJournals.length} RCM settlement(s) missing valid journal or reversal link.`,
+            affected_ids: badSettlementJournals.map((r) => r.id),
+        });
+        // 7. Linked credit notes <= original invoice (taxable, GST, cess, total)
+        const overCredited = (0, sqlHelpers_1.queryAll)(db, `SELECT orig.id
+       FROM transactions orig
+       JOIN transactions cn ON cn.original_txn_id = orig.id
+       WHERE cn.txn_type = 'credit_note' AND cn.status != 'cancelled'
+       GROUP BY orig.id
+       HAVING SUM(cn.total_paise) > orig.total_paise
+           OR SUM(cn.subtotal_paise - cn.discount_paise) > (orig.subtotal_paise - orig.discount_paise)
+           OR SUM(cn.tax_paise) > orig.tax_paise
+           OR SUM(cn.cess_paise) > orig.cess_paise`);
+        checks.push({
+            id: 'linked_note_balances',
+            title: 'Linked Credit Notes Within Original Document Limits',
+            status: overCredited.length === 0 ? 'passed' : 'failed',
+            summary: overCredited.length === 0
+                ? 'All linked credit notes are within original taxable, GST, Cess, and total limits.'
+                : `${overCredited.length} over-credited document(s) found.`,
+            affected_ids: overCredited.map((r) => r.id),
+        });
+        // 8. LUT/Bond export zero tax
+        const badLut = (0, sqlHelpers_1.queryAll)(db, `SELECT id FROM transactions
+       WHERE export_type != '' AND export_gst_mode = 'lut_bond' AND status != 'cancelled'
+         AND (tax_paise > 0 OR cess_paise > 0)`);
+        checks.push({
+            id: 'export_lut_tax',
+            title: 'LUT/Bond Zero-Rated Exports Have Zero GST/Cess',
+            status: badLut.length === 0 ? 'passed' : 'failed',
+            summary: badLut.length === 0
+                ? 'All LUT/Bond exports carry zero GST and Cess.'
+                : `${badLut.length} LUT/Bond export(s) illegally charged tax.`,
+            affected_ids: badLut.map((r) => r.id),
+        });
+        // 9. GST Electronic Cash Ledger vs deposits minus offsets
+        const depSum = (0, sqlHelpers_1.queryOne)(db, 'SELECT COALESCE(SUM(total_paise), 0) AS s FROM gst_cash_ledger_deposits WHERE is_reversed = 0')?.s ?? 0;
+        const offSum = (0, sqlHelpers_1.queryOne)(db, "SELECT COALESCE(SUM(amount_paise), 0) AS s FROM rcm_settlements WHERE is_reversed = 0 AND offset_type = 'cash_ledger'")?.s ?? 0;
+        const cashLedgerBal = getBalPaise('1330');
+        checks.push({
+            id: 'gst_cash_ledger_balance',
+            title: 'GST Electronic Cash Ledger vs Deposits Minus Offsets',
+            status: cashLedgerBal === depSum - offSum ? 'passed' : 'failed',
+            summary: `Electronic Cash Ledger (${cashLedgerBal / 100}) vs net deposits (${(depSum - offSum) / 100}).`,
+            affected_ids: [],
+        });
+        // 10. Tax-head-wise Electronic Cash Ledger non-negative check
+        const heads = (0, sqlHelpers_1.queryOne)(db, `SELECT
+         COALESCE((SELECT SUM(cgst_paise) FROM gst_cash_ledger_deposits WHERE is_reversed = 0), 0)
+           - COALESCE((SELECT SUM(cgst_paise) FROM rcm_settlements WHERE is_reversed = 0), 0) AS cgst,
+         COALESCE((SELECT SUM(sgst_paise) FROM gst_cash_ledger_deposits WHERE is_reversed = 0), 0)
+           - COALESCE((SELECT SUM(sgst_paise) FROM rcm_settlements WHERE is_reversed = 0), 0) AS sgst,
+         COALESCE((SELECT SUM(utgst_paise) FROM gst_cash_ledger_deposits WHERE is_reversed = 0), 0)
+           - COALESCE((SELECT SUM(utgst_paise) FROM rcm_settlements WHERE is_reversed = 0), 0) AS utgst,
+         COALESCE((SELECT SUM(igst_paise) FROM gst_cash_ledger_deposits WHERE is_reversed = 0), 0)
+           - COALESCE((SELECT SUM(igst_paise) FROM rcm_settlements WHERE is_reversed = 0), 0) AS igst,
+         COALESCE((SELECT SUM(cess_paise) FROM gst_cash_ledger_deposits WHERE is_reversed = 0), 0)
+           - COALESCE((SELECT SUM(cess_paise) FROM rcm_settlements WHERE is_reversed = 0), 0) AS cess`) ?? { cgst: 0, sgst: 0, utgst: 0, igst: 0, cess: 0 };
+        const headsOk = heads.cgst >= 0 && heads.sgst >= 0 && heads.utgst >= 0 && heads.igst >= 0 && heads.cess >= 0;
+        checks.push({
+            id: 'gst_cash_ledger_heads',
+            title: 'GST Electronic Cash Ledger Tax-Head Balances',
+            status: headsOk ? 'passed' : 'failed',
+            summary: headsOk
+                ? 'All tax-head balances (CGST/SGST/UTGST/IGST/Cess) in Electronic Cash Ledger are non-negative.'
+                : `Negative tax-head balance detected: ${JSON.stringify(heads)}.`,
+            affected_ids: [],
+        });
+        const hasFailed = checks.some((c) => c.status === 'failed');
+        const hasWarn = checks.some((c) => c.status === 'warning');
+        return {
+            overall_status: hasFailed ? 'failed' : hasWarn ? 'warning' : 'passed',
+            checked_at: new Date().toISOString(),
+            checks,
+        };
+    }
+    getControlAccountReconciliation() {
+        const db = this.getDb();
+        const arAccId = (0, sqlHelpers_1.queryOne)(db, "SELECT id FROM accounts WHERE code = '1100'")?.id ?? 0;
+        const apAccId = (0, sqlHelpers_1.queryOne)(db, "SELECT id FROM accounts WHERE code = '2100'")?.id ?? 0;
+        const arLedgerP = (0, sqlHelpers_1.queryOne)(db, 'SELECT COALESCE(SUM(debit_paise - credit_paise), 0) AS bal FROM ledger_entries WHERE account_id = ?', [arAccId])?.bal ?? 0;
+        const apLedgerP = (0, sqlHelpers_1.queryOne)(db, 'SELECT COALESCE(SUM(credit_paise - debit_paise), 0) AS bal FROM ledger_entries WHERE account_id = ?', [apAccId])?.bal ?? 0;
+        const unattrArP = (0, sqlHelpers_1.queryOne)(db, 'SELECT COALESCE(SUM(debit_paise - credit_paise), 0) AS bal FROM ledger_entries WHERE account_id = ? AND party_id IS NULL', [arAccId])?.bal ?? 0;
+        const unattrApP = (0, sqlHelpers_1.queryOne)(db, 'SELECT COALESCE(SUM(credit_paise - debit_paise), 0) AS bal FROM ledger_entries WHERE account_id = ? AND party_id IS NULL', [apAccId])?.bal ?? 0;
+        const parties = (0, sqlHelpers_1.queryAll)(db, 'SELECT id, name, opening_balance_paise, balance_type FROM parties ORDER BY id ASC');
+        let arSubTotalP = 0;
+        let apSubTotalP = 0;
+        const party_mismatches = [];
+        for (const p of parties) {
+            const pArLedP = (0, sqlHelpers_1.queryOne)(db, 'SELECT COALESCE(SUM(debit_paise - credit_paise), 0) AS bal FROM ledger_entries WHERE account_id = ? AND party_id = ?', [arAccId, p.id])?.bal ?? 0;
+            const pApLedP = (0, sqlHelpers_1.queryOne)(db, 'SELECT COALESCE(SUM(credit_paise - debit_paise), 0) AS bal FROM ledger_entries WHERE account_id = ? AND party_id = ?', [apAccId, p.id])?.bal ?? 0;
+            const pArObP = p.balance_type === 'receivable' ? p.opening_balance_paise : 0;
+            const pApObP = p.balance_type === 'payable' ? p.opening_balance_paise : 0;
+            const pArTxnP = (0, sqlHelpers_1.queryOne)(db, `SELECT COALESCE(SUM(
+             CASE
+               WHEN txn_type = 'sale' THEN balance_due_paise
+               WHEN txn_type = 'sale_return' OR (txn_type = 'credit_note' AND note_direction = 'sale') THEN -balance_due_paise
+               WHEN txn_type = 'debit_note' AND note_direction = 'sale' THEN balance_due_paise
+               ELSE 0
+             END
+           ), 0) AS s FROM transactions WHERE party_id = ? AND status NOT IN ('draft', 'cancelled')`, [p.id])?.s ?? 0;
+            const pApTxnP = (0, sqlHelpers_1.queryOne)(db, `SELECT COALESCE(SUM(
+             CASE
+               WHEN txn_type = 'purchase' THEN (CASE WHEN is_rcm = 1 THEN MAX(0, balance_due_paise - tax_paise - cess_paise) ELSE balance_due_paise END)
+               WHEN txn_type = 'purchase_return' OR (txn_type = 'credit_note' AND note_direction = 'purchase') THEN -balance_due_paise
+               WHEN txn_type = 'debit_note' AND note_direction = 'purchase' THEN balance_due_paise
+               ELSE 0
+             END
+           ), 0) AS s FROM transactions WHERE party_id = ? AND status NOT IN ('draft', 'cancelled')`, [p.id])?.s ?? 0;
+            const pArSubP = pArObP + pArTxnP;
+            const pApSubP = pApObP + pApTxnP;
+            arSubTotalP += pArSubP;
+            apSubTotalP += pApSubP;
+            if (Math.abs(pArLedP - pArSubP) > 1 || Math.abs(pApLedP - pApSubP) > 1) {
+                party_mismatches.push({
+                    party_id: p.id,
+                    party_name: p.name,
+                    ar_ledger: (0, money_1.fromPaise)(pArLedP),
+                    ar_subledger: (0, money_1.fromPaise)(pArSubP),
+                    ap_ledger: (0, money_1.fromPaise)(pApLedP),
+                    ap_subledger: (0, money_1.fromPaise)(pApSubP),
+                });
+            }
+        }
+        return {
+            ar_ledger: (0, money_1.fromPaise)(arLedgerP),
+            ar_subledger: (0, money_1.fromPaise)(arSubTotalP),
+            ar_unexplained_difference: (0, money_1.fromPaise)(arLedgerP - arSubTotalP),
+            ar_balanced: Math.abs(arLedgerP - arSubTotalP) <= 1,
+            ap_ledger: (0, money_1.fromPaise)(apLedgerP),
+            ap_subledger: (0, money_1.fromPaise)(apSubTotalP),
+            ap_unexplained_difference: (0, money_1.fromPaise)(apLedgerP - apSubTotalP),
+            ap_balanced: Math.abs(apLedgerP - apSubTotalP) <= 1,
+            unattributed_ar_ledger: (0, money_1.fromPaise)(unattrArP),
+            unattributed_ap_ledger: (0, money_1.fromPaise)(unattrApP),
+            party_mismatches,
+        };
+    }
+    getHistoricalCogsDiagnostics() {
+        const db = this.getDb();
+        const invAssetId = (0, sqlHelpers_1.queryOne)(db, "SELECT id FROM accounts WHERE name = 'Inventory Asset'")?.id ?? 0;
+        const cogsAccId = (0, sqlHelpers_1.queryOne)(db, "SELECT id FROM accounts WHERE name = 'Cost of Goods Sold'")?.id ?? 0;
+        const ledgerPaise = (0, sqlHelpers_1.queryOne)(db, 'SELECT COALESCE(SUM(debit_paise - credit_paise), 0) AS bal FROM ledger_entries WHERE account_id = ?', [invAssetId])?.bal ?? 0;
+        const products = (0, sqlHelpers_1.queryAll)(db, "SELECT id, current_stock_milli, avg_cost_micros, purchase_price_paise FROM items WHERE type = 'product'");
+        const wacValuationPaise = products.reduce((s, r) => s +
+            (r.avg_cost_micros > 0
+                ? (0, money_1.computeCogsPaise)(r.current_stock_milli, r.avg_cost_micros)
+                : Math.round((r.current_stock_milli * r.purchase_price_paise) / 1000)), 0);
+        const sales = (0, sqlHelpers_1.queryAll)(db, "SELECT id, txn_type, txn_number, txn_date, status FROM transactions WHERE txn_type IN ('sale', 'sale_return') ORDER BY txn_date ASC, id ASC");
+        const recalculated_vs_posted_cogs = [];
+        const missing_cogs_adjustments = [];
+        const reversal_inconsistencies = [];
+        for (const s of sales) {
+            const posted = (0, sqlHelpers_1.queryOne)(db, 'SELECT COALESCE(SUM(debit_paise - credit_paise), 0) AS bal FROM ledger_entries WHERE account_id = ? AND transaction_id = ?', [cogsAccId, s.id])?.bal ?? 0;
+            if (s.status === 'cancelled') {
+                if (posted !== 0)
+                    reversal_inconsistencies.push(s.id);
+                continue;
+            }
+            if (s.status === 'draft')
+                continue;
+            const lineSum = (0, sqlHelpers_1.queryOne)(db, 'SELECT COALESCE(SUM(cogs_paise), 0) AS s FROM transaction_items WHERE transaction_id = ?', [s.id])?.s ?? 0;
+            const recalc = s.txn_type === 'sale_return' ? -lineSum : lineSum;
+            const diff = recalc - posted;
+            recalculated_vs_posted_cogs.push({
+                txn_id: s.id,
+                txn_number: s.txn_number,
+                txn_date: s.txn_date,
+                posted_cogs_paise: posted,
+                recalculated_cogs_paise: recalc,
+                diff_paise: diff,
+            });
+            if (diff !== 0)
+                missing_cogs_adjustments.push(s.id);
+        }
+        const dupAudit = (0, sqlHelpers_1.queryAll)(db, `SELECT entity_id FROM audit_logs
+       WHERE entity_type = 'historical_cogs_adjustment'
+       GROUP BY entity_id, reason
+       HAVING COUNT(*) > 1`).map((r) => r.entity_id);
+        const invDiff = ledgerPaise - wacValuationPaise;
+        const passed = Math.abs(invDiff) <= 10 &&
+            missing_cogs_adjustments.length === 0 &&
+            dupAudit.length === 0 &&
+            reversal_inconsistencies.length === 0;
+        return {
+            inventory_valuation_vs_ledger: {
+                ledger_paise: ledgerPaise,
+                wac_valuation_paise: wacValuationPaise,
+                diff_paise: invDiff,
+                passed: Math.abs(invDiff) <= 10,
+            },
+            recalculated_vs_posted_cogs,
+            missing_cogs_adjustments,
+            duplicate_cogs_adjustments: dupAudit,
+            reversal_inconsistencies,
+            passed,
+        };
+    }
+    getPurchaseReturnDiagnostics() {
+        const db = this.getDb();
+        const invAssetId = (0, sqlHelpers_1.queryOne)(db, "SELECT id FROM accounts WHERE name = 'Inventory Asset'")?.id ?? 0;
+        const purAccId = (0, sqlHelpers_1.queryOne)(db, "SELECT id FROM accounts WHERE name = 'Purchase Account'")?.id ?? 0;
+        const allReturns = (0, sqlHelpers_1.queryAll)(db, `SELECT id, txn_number, txn_date, subtotal_paise, discount_paise, original_txn_id, status
+       FROM transactions
+       WHERE txn_type = 'purchase_return'
+       ORDER BY txn_date ASC, id ASC`);
+        const returns = [];
+        const missing_original_links = [];
+        const duplicate_return_postings = [];
+        const reversal_inconsistencies = [];
+        let total_invoice_value_paise = 0;
+        let total_carrying_removed_paise = 0;
+        let total_ppv_paise = 0;
+        for (const r of allReturns) {
+            if (r.status === 'cancelled') {
+                const netInv = (0, sqlHelpers_1.queryOne)(db, 'SELECT COALESCE(SUM(debit_paise - credit_paise), 0) AS bal FROM ledger_entries WHERE account_id = ? AND transaction_id = ?', [invAssetId, r.id])?.bal ?? 0;
+                if (netInv !== 0)
+                    reversal_inconsistencies.push(r.id);
+                continue;
+            }
+            if (r.status === 'draft')
+                continue;
+            const jCount = (0, sqlHelpers_1.queryOne)(db, "SELECT COUNT(*) AS cnt FROM journal_entries WHERE source_type = 'transaction' AND source_id = ? AND is_reversal = 0", [r.id])?.cnt ?? 0;
+            if (jCount > 1)
+                duplicate_return_postings.push(r.id);
+            const linkCount = (0, sqlHelpers_1.queryOne)(db, 'SELECT COUNT(*) AS cnt FROM document_links WHERE child_txn_id = ?', [r.id])?.cnt ?? 0;
+            const hasOrig = Boolean(r.original_txn_id || linkCount > 0);
+            if (!hasOrig)
+                missing_original_links.push(r.id);
+            const invNetP = Math.max(0, r.subtotal_paise - r.discount_paise);
+            const carryingP = (0, sqlHelpers_1.queryOne)(db, 'SELECT COALESCE(SUM(cogs_paise), 0) AS s FROM transaction_items WHERE transaction_id = ?', [r.id])?.s ?? 0;
+            const ppvP = (0, sqlHelpers_1.queryOne)(db, 'SELECT COALESCE(SUM(credit_paise - debit_paise), 0) AS bal FROM ledger_entries WHERE account_id = ? AND transaction_id = ?', [purAccId, r.id])?.bal ?? 0;
+            total_invoice_value_paise += invNetP;
+            total_carrying_removed_paise += carryingP;
+            total_ppv_paise += ppvP;
+            returns.push({
+                txn_id: r.id,
+                txn_number: r.txn_number,
+                txn_date: r.txn_date,
+                has_original_link: hasOrig,
+                invoice_net_value_paise: invNetP,
+                inventory_carrying_removed_paise: carryingP,
+                purchase_price_variance_paise: ppvP,
+            });
+        }
+        const invDiag = this.getHistoricalCogsDiagnostics().inventory_valuation_vs_ledger;
+        const passed = invDiag.passed &&
+            duplicate_return_postings.length === 0 &&
+            reversal_inconsistencies.length === 0;
+        return {
+            returns,
+            total_invoice_value_paise,
+            total_carrying_removed_paise,
+            total_ppv_paise,
+            missing_original_links,
+            duplicate_return_postings,
+            reversal_inconsistencies,
+            inventory_asset_reconciled: invDiag.passed,
+            passed,
         };
     }
     getWarehouseStockSummary(warehouseId) {

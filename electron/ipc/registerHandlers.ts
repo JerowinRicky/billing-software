@@ -97,8 +97,11 @@ export function registerIpcHandlers(dbManager: DatabaseManager): void {
   );
 
   // Transactions
-  ipcMain.handle(IPC_CHANNELS.TXN_LIST, (_e, txnTypes?: TxnType[]) =>
-    dbManager.transactions.listTransactions(txnTypes)
+  ipcMain.handle(IPC_CHANNELS.TXN_LIST, (_e, txnTypes?: TxnType[], opts?: { limit?: number; offset?: number; search?: string; fromDate?: string; toDate?: string }) =>
+    dbManager.transactions.listTransactions(txnTypes, opts)
+  );
+  ipcMain.handle(IPC_CHANNELS.TXN_LIST_PAGE, (_e, txnTypes?: TxnType[], opts?: { limit?: number; offset?: number; search?: string; fromDate?: string; toDate?: string }) =>
+    dbManager.transactions.listTransactionsPage(txnTypes, opts)
   );
   ipcMain.handle(IPC_CHANNELS.TXN_DETAIL, (_e, txnId: number) =>
     dbManager.transactions.getTransactionDetail(txnId)
@@ -360,6 +363,63 @@ export function registerIpcHandlers(dbManager: DatabaseManager): void {
         notes?: string;
       }
     ) => dbManager.withWriteLock(() => dbManager.transactions.settleRcmLiability(input))
+  );
+  ipcMain.handle(IPC_CHANNELS.RCM_SETTLEMENT_LIST, (_e, transactionId: number) =>
+    dbManager.transactions.listRcmSettlements(transactionId)
+  );
+  ipcMain.handle(IPC_CHANNELS.RCM_SETTLEMENT_REVERSE, (_e, settlementId: number, reason: string) =>
+    dbManager.withWriteLock(() => dbManager.transactions.reverseRcmSettlement(settlementId, reason))
+  );
+  ipcMain.handle(IPC_CHANNELS.GST_CASH_DEPOSIT, (_e, input: any) =>
+    dbManager.withWriteLock(() => dbManager.transactions.depositGstCashLedger(input))
+  );
+  ipcMain.handle(IPC_CHANNELS.GST_CASH_DEPOSIT_LIST, () =>
+    dbManager.transactions.listGstCashDeposits()
+  );
+  ipcMain.handle(IPC_CHANNELS.GST_CASH_DEPOSIT_REVERSE, (_e, depositId: number, reason: string) =>
+    dbManager.withWriteLock(() => dbManager.transactions.reverseGstCashDeposit(depositId, reason))
+  );
+  ipcMain.handle(IPC_CHANNELS.GST_CASH_BALANCE, () =>
+    dbManager.transactions.getGstCashLedgerBalance()
+  );
+  ipcMain.handle(IPC_CHANNELS.RCM_OFFSET, (_e, input: any) =>
+    dbManager.withWriteLock(() => dbManager.transactions.offsetRcmLiability(input))
+  );
+  ipcMain.handle(IPC_CHANNELS.GST_RETURN_PREPARE, (_e, input: any, savePreparation?: boolean) =>
+    dbManager.withWriteLock(() => dbManager.gstReports.prepareReturns(input, savePreparation ?? true))
+  );
+  ipcMain.handle(IPC_CHANNELS.GST_RETURN_LIST, () =>
+    dbManager.gstReports.listPreparations()
+  );
+  ipcMain.handle(IPC_CHANNELS.GST_RETURN_EXPORT_JSON, (_e, input: any) =>
+    dbManager.withWriteLock(() => dbManager.gstReports.exportGstr1PortalJson(input))
+  );
+  ipcMain.handle(IPC_CHANNELS.GST_RETURN_LOCK_PERIOD, (_e, periodKey: string, notes?: string) =>
+    dbManager.withWriteLock(() => dbManager.gstReports.lockPeriod(periodKey, notes))
+  );
+  ipcMain.handle(IPC_CHANNELS.GST2B_PREVIEW, (_e, params: any) =>
+    dbManager.gstr2b.previewGstr2bJson(params)
+  );
+  ipcMain.handle(IPC_CHANNELS.GST2B_IMPORT, (_e, params: any) =>
+    dbManager.withWriteLock(() => dbManager.gstr2b.importGstr2bJson(params))
+  );
+  ipcMain.handle(IPC_CHANNELS.GST2B_GET_SUMMARY, (_e, periodKey: string) =>
+    dbManager.gstr2b.getGstr2bSummary(periodKey)
+  );
+  ipcMain.handle(IPC_CHANNELS.GST2B_CONFIRM_MATCH, (_e, reconId: number, purchaseTxnId: number) =>
+    dbManager.withWriteLock(() => dbManager.gstr2b.confirmGstr2bMatch(reconId, purchaseTxnId))
+  );
+  ipcMain.handle(IPC_CHANNELS.GST2B_SET_ELIGIBILITY, (_e, params: any) =>
+    dbManager.withWriteLock(() => dbManager.gstr2b.setEligibilityDecision(params))
+  );
+  ipcMain.handle(IPC_CHANNELS.GST2B_RECORD_CLAIM, (_e, params: any) =>
+    dbManager.withWriteLock(() => dbManager.gstr2b.recordItcClaim(params))
+  );
+  ipcMain.handle(IPC_CHANNELS.GST2B_LIST_CLAIMS, (_e, reconId: number) =>
+    dbManager.gstr2b.listItcClaims(reconId)
+  );
+  ipcMain.handle(IPC_CHANNELS.GST2B_ITC_ACCOUNTING_RECON, (_e, periodKey?: string) =>
+    dbManager.gstr2b.getItcAccountingReconciliation(periodKey)
   );
 
   // Settings

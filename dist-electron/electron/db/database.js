@@ -15,6 +15,8 @@ const journalDal_1 = require("./journalDal");
 const mastersDal_1 = require("./mastersDal");
 const paymentsDal_1 = require("./paymentsDal");
 const persistence_1 = require("./persistence");
+const gstReportsDal_1 = require("./gstReportsDal");
+const gstr2bDal_1 = require("./gstr2bDal");
 const reportsDal_1 = require("./reportsDal");
 const schema_1 = require("./schema");
 const sqlHelpers_1 = require("./sqlHelpers");
@@ -45,6 +47,8 @@ class DatabaseManager {
     masters;
     transactions;
     reports;
+    gstReports;
+    gstr2b;
     journal;
     inventory;
     advancedInventory;
@@ -57,6 +61,8 @@ class DatabaseManager {
         this.masters = new mastersDal_1.MastersDal(() => this.getDb(), () => this.persistActiveCompany(), this.inventory, this.journal);
         this.transactions = new transactionsDal_1.TransactionsDal(() => this.getDb(), () => this.persistActiveCompany(), this.inventory, this.journal, this.payments, this.advancedInventory, () => this.getActiveCompany());
         this.reports = new reportsDal_1.ReportsDal(() => this.getDb(), () => this.getActiveCompany());
+        this.gstReports = new gstReportsDal_1.GstReportsDal(() => this.getDb(), () => this.persistActiveCompany(), () => this.getActiveCompany());
+        this.gstr2b = new gstr2bDal_1.Gstr2bDal(() => this.getDb(), () => this.persistActiveCompany(), () => this.getActiveCompany(), this.journal);
         this.sqlJs = sqlJs;
         this.dataDir = node_path_1.default.join(userDataPath, 'companies');
         node_fs_1.default.mkdirSync(this.dataDir, { recursive: true });
@@ -156,6 +162,9 @@ class DatabaseManager {
             this.persistActiveCompany();
             this.activeCompanyDb.close();
             this.activeCompanyDb = null;
+        }
+        if (node_path_1.default.basename(row.db_file) !== row.db_file || row.db_file.includes('..')) {
+            throw new Error(`Invalid company database filename: ${row.db_file}`);
         }
         const companyDbPath = node_path_1.default.join(this.dataDir, row.db_file);
         const loaded = (0, persistence_1.loadDbWithRecovery)(this.sqlJs, companyDbPath);

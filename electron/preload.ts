@@ -54,6 +54,7 @@ const IPC_CHANNELS = {
   ITEM_ADJUST_STOCK: 'item:adjustStock',
   ITEM_STOCK_MOVEMENTS: 'item:stockMovements',
   TXN_LIST: 'txn:list',
+  TXN_LIST_PAGE: 'txn:listPage',
   TXN_DETAIL: 'txn:detail',
   TXN_NEXT_NUMBER: 'txn:nextNumber',
   TXN_CREATE: 'txn:create',
@@ -125,6 +126,26 @@ const IPC_CHANNELS = {
   REPORT_WAREHOUSE_VALUATION: 'report:warehouseValuation',
   RCM_RULE_LIST: 'rcm:ruleList',
   RCM_SETTLE: 'rcm:settle',
+  RCM_SETTLEMENT_LIST: 'rcm:settlementList',
+  RCM_SETTLEMENT_REVERSE: 'rcm:settlementReverse',
+  GST_CASH_DEPOSIT: 'gstCash:deposit',
+  GST_CASH_DEPOSIT_LIST: 'gstCash:depositList',
+  GST_CASH_DEPOSIT_REVERSE: 'gstCash:depositReverse',
+  GST_CASH_BALANCE: 'gstCash:balance',
+  RCM_OFFSET: 'rcm:offset',
+  GST_RETURN_PREPARE: 'gstReturn:prepare',
+  GST_RETURN_LIST: 'gstReturn:list',
+  GST_RETURN_EXPORT_JSON: 'gstReturn:exportJson',
+  GST_RETURN_LOCK_PERIOD: 'gstReturn:lockPeriod',
+  GST2B_PREVIEW: 'gst2b:preview',
+  GST2B_IMPORT: 'gst2b:import',
+  GST2B_RECONCILE: 'gst2b:reconcile',
+  GST2B_GET_SUMMARY: 'gst2b:getSummary',
+  GST2B_CONFIRM_MATCH: 'gst2b:confirmMatch',
+  GST2B_SET_ELIGIBILITY: 'gst2b:setEligibility',
+  GST2B_RECORD_CLAIM: 'gst2b:recordClaim',
+  GST2B_LIST_CLAIMS: 'gst2b:listClaims',
+  GST2B_ITC_ACCOUNTING_RECON: 'gst2b:itcAccountingRecon',
   SETTINGS_GET: 'settings:get',
   SETTINGS_SAVE: 'settings:save',
   ACCOUNT_LIST: 'account:list',
@@ -171,8 +192,10 @@ const billingApi: BillingApi = {
     ipcRenderer.invoke(IPC_CHANNELS.ITEM_ADJUST_STOCK, input),
   getStockMovements: (itemId: number) =>
     ipcRenderer.invoke(IPC_CHANNELS.ITEM_STOCK_MOVEMENTS, itemId),
-  listTransactions: (txnTypes?: TxnType[]) =>
-    ipcRenderer.invoke(IPC_CHANNELS.TXN_LIST, txnTypes),
+  listTransactions: (txnTypes?: TxnType[], opts?: { limit?: number; offset?: number; search?: string; fromDate?: string; toDate?: string }) =>
+    ipcRenderer.invoke(IPC_CHANNELS.TXN_LIST, txnTypes, opts),
+  listTransactionsPage: (txnTypes?: TxnType[], opts?: { limit?: number; offset?: number; search?: string; fromDate?: string; toDate?: string }) =>
+    ipcRenderer.invoke(IPC_CHANNELS.TXN_LIST_PAGE, txnTypes, opts),
   getTransactionDetail: (txnId: number) => ipcRenderer.invoke(IPC_CHANNELS.TXN_DETAIL, txnId),
   getNextTxnNumber: (txnType: TxnType) =>
     ipcRenderer.invoke(IPC_CHANNELS.TXN_NEXT_NUMBER, txnType),
@@ -346,6 +369,44 @@ const billingApi: BillingApi = {
     reference_no?: string;
     notes?: string;
   }) => ipcRenderer.invoke(IPC_CHANNELS.RCM_SETTLE, input),
+  listRcmSettlements: (transactionId: number) =>
+    ipcRenderer.invoke(IPC_CHANNELS.RCM_SETTLEMENT_LIST, transactionId),
+  reverseRcmSettlement: (settlementId: number, reason: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.RCM_SETTLEMENT_REVERSE, settlementId, reason),
+  depositGstCashLedger: (input: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.GST_CASH_DEPOSIT, input),
+  listGstCashDeposits: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.GST_CASH_DEPOSIT_LIST),
+  reverseGstCashDeposit: (depositId: number, reason: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.GST_CASH_DEPOSIT_REVERSE, depositId, reason),
+  getGstCashLedgerBalance: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.GST_CASH_BALANCE),
+  offsetRcmLiability: (input: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.RCM_OFFSET, input),
+  prepareGstReturns: (input: unknown, savePreparation?: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.GST_RETURN_PREPARE, input, savePreparation),
+  listGstReturnPreparations: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.GST_RETURN_LIST),
+  exportGstr1PortalJson: (input: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.GST_RETURN_EXPORT_JSON, input),
+  lockGstPeriod: (periodKey: string, notes?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.GST_RETURN_LOCK_PERIOD, periodKey, notes),
+  previewGstr2bJson: (params: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.GST2B_PREVIEW, params),
+  importGstr2bJson: (params: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.GST2B_IMPORT, params),
+  getGstr2bSummary: (periodKey: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.GST2B_GET_SUMMARY, periodKey),
+  confirmGstr2bMatch: (reconId: number, purchaseTxnId: number) =>
+    ipcRenderer.invoke(IPC_CHANNELS.GST2B_CONFIRM_MATCH, reconId, purchaseTxnId),
+  setGstr2bEligibility: (params: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.GST2B_SET_ELIGIBILITY, params),
+  recordGstr2bItcClaim: (params: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.GST2B_RECORD_CLAIM, params),
+  listGstr2bItcClaims: (reconId: number) =>
+    ipcRenderer.invoke(IPC_CHANNELS.GST2B_LIST_CLAIMS, reconId),
+  getItcAccountingReconciliation: (periodKey?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.GST2B_ITC_ACCOUNTING_RECON, periodKey),
 };
 
 contextBridge.exposeInMainWorld('billingApi', billingApi);

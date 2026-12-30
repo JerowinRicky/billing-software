@@ -300,7 +300,7 @@ export function InvoicePrintModal({ company, detail, onClose }: InvoicePrintModa
                         <td className="num">{formatMoney(taxable, company.currency)}</td>
                         <td className="num">
                           {formatMoney(line.tax_amount, company.currency)}
-                          {line.tax_rate_percent !== undefined ? ` (${line.tax_rate_percent}%)` : ''}
+                          {line.tax_rate_percent != null ? ` (${line.tax_rate_percent}%)` : ''}
                         </td>
                         <td className="num">{formatMoney(line.line_total, company.currency)}</td>
                       </tr>

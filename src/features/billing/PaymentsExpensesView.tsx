@@ -66,7 +66,7 @@ export function PaymentsExpensesView({
       setAccounts(accList);
       setBanks(bankList);
     } else {
-      const expList = await window.billingApi.listTransactions(['expense']);
+      const expList = await window.billingApi.listTransactions(['expense'], { limit: 200, offset: 0 });
       setExpenses(expList);
     }
   }, [mode]);
@@ -78,7 +78,7 @@ export function PaymentsExpensesView({
   const loadPartyOpenInvoices = async (pid: number, dir: 'in' | 'out') => {
     const targetType = dir === 'in' ? 'sale' : 'purchase';
     const [txns, adv] = await Promise.all([
-      window.billingApi.listTransactions([targetType]),
+      window.billingApi.listTransactions([targetType], { limit: 500, offset: 0 }),
       window.billingApi.getPartyAdvanceSummary(pid),
     ]);
     setOpenInvoices(txns.filter((t) => t.party_id === pid && t.balance_due > 0));

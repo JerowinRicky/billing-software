@@ -32,6 +32,7 @@ import { ItemsView } from '@src/features/items/ItemsView';
 import { WarehousesView } from '@src/features/inventory/WarehousesView';
 import { AdvancedInventoryView } from '@src/features/inventory/AdvancedInventoryView';
 import { PartiesView } from '@src/features/parties/PartiesView';
+import { GstReportsView } from '@src/features/gst/GstReportsView';
 import { ReportsView } from '@src/features/reports/ReportsView';
 import { SettingsView } from '@src/features/settings/SettingsView';
 import { UtilitiesView } from '@src/features/utilities/UtilitiesView';
@@ -95,6 +96,7 @@ const NAV_GROUPS: NavGroup[] = [
   },
   { id: 'cash_bank', label: 'Cash & Bank', icon: Landmark, target: 'cash_bank' },
   { id: 'reports', label: 'Reports', icon: BarChart3, target: 'reports' },
+  { id: 'gst_reports', label: 'GST Returns', icon: BarChart3, target: 'gst_reports' },
   { id: 'utilities', label: 'Utilities', icon: Wrench, target: 'utilities' },
   { id: 'settings', label: 'Settings', icon: Settings, target: 'settings' },
 ];
@@ -373,6 +375,8 @@ export function App() {
               <CashBankView currency={activeCompany?.currency || 'INR'} />
             ) : section === 'reports' ? (
               <ReportsView currency={activeCompany?.currency || 'INR'} />
+            ) : section === 'gst_reports' ? (
+              <GstReportsView currency={activeCompany?.currency || 'INR'} />
             ) : section === 'utilities' ? (
               <UtilitiesView company={activeCompany} onNavigate={setSection} />
             ) : (

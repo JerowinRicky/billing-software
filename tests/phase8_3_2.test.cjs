@@ -119,6 +119,7 @@ test('Phase 8.3.2: Credit/Debit Notes, RCM, Compensation Cess, Export/SEZ & Reco
       party_id: cust.id,
       note_direction: 'sale',
       note_reason: 'price_correction',
+      tax_incidence_not_passed: true,
       affect_inventory: false,
       notes: `Ref: ${sale.txn_number}`,
       items: [{
@@ -145,6 +146,7 @@ test('Phase 8.3.2: Credit/Debit Notes, RCM, Compensation Cess, Export/SEZ & Reco
       party_id: cust.id,
       note_direction: 'sale',
       note_reason: 'goods_return',
+      tax_incidence_not_passed: true,
       affect_inventory: true,
       source_links: [{
         line_index: 0,
@@ -174,6 +176,7 @@ test('Phase 8.3.2: Credit/Debit Notes, RCM, Compensation Cess, Export/SEZ & Reco
       party_id: cust.id,
       note_direction: 'sale',
       note_reason: 'price_correction',
+      tax_incidence_not_passed: true,
       affect_inventory: false,
       items: [{ item_id: null, description: 'Freight recovery', qty: 1, unit_price: 500, discount_percent: 0, tax_rate_id: tax18.id, tax_amount: 90, line_total: 590 }],
     });
@@ -206,8 +209,8 @@ test('Phase 8.3.2: Credit/Debit Notes, RCM, Compensation Cess, Export/SEZ & Reco
     assert.equal(rcmPur.balance_due, 2000);
     // RCM GST Payable (2320) = 100 rupees
     assert.equal(getAccountBalanceByCode(dm, '2320'), 100);
-    // RCM ITC Clearing (1320) nets to 0 (Dr 10000, Cr 10000)
-    assert.equal(getAccountBalanceByCode(dm, '1320'), 0);
+    // RCM ITC Clearing (1320) holds 100 rupees pending cash settlement
+    assert.equal(getAccountBalanceByCode(dm, '1320'), 100);
 
     // Over-settlement rejected
     const cashAccId = dm.journal.getAccountIdByName('Cash in Hand');
@@ -229,6 +232,7 @@ test('Phase 8.3.2: Credit/Debit Notes, RCM, Compensation Cess, Export/SEZ & Reco
     });
     assert.equal(settled.rcm_settled_amount, 100);
     assert.equal(getAccountBalanceByCode(dm, '2320'), 0);
+    assert.equal(getAccountBalanceByCode(dm, '1320'), 0);
 
     // RCM Purchase (ITC ineligible)
     const rcmIneligible = dm.transactions.createTransaction({

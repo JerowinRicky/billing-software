@@ -22,6 +22,8 @@ import {
   loadDbWithRecovery,
   type PersistenceFsOps,
 } from './persistence';
+import { GstReportsDal } from './gstReportsDal';
+import { Gstr2bDal } from './gstr2bDal';
 import { ReportsDal } from './reportsDal';
 import { runCompanyMigrations } from './schema';
 import { queryAll, queryOne } from './sqlHelpers';
@@ -74,6 +76,8 @@ export class DatabaseManager {
   public readonly masters: MastersDal;
   public readonly transactions: TransactionsDal;
   public readonly reports: ReportsDal;
+  public readonly gstReports: GstReportsDal;
+  public readonly gstr2b: Gstr2bDal;
   public readonly journal: JournalDal;
   public readonly inventory: InventoryDal;
   public readonly advancedInventory: AdvancedInventoryDal;
@@ -115,6 +119,17 @@ export class DatabaseManager {
     this.reports = new ReportsDal(
       () => this.getDb(),
       () => this.getActiveCompany()
+    );
+    this.gstReports = new GstReportsDal(
+      () => this.getDb(),
+      () => this.persistActiveCompany(),
+      () => this.getActiveCompany()
+    );
+    this.gstr2b = new Gstr2bDal(
+      () => this.getDb(),
+      () => this.persistActiveCompany(),
+      () => this.getActiveCompany(),
+      this.journal
     );
     this.sqlJs = sqlJs;
     this.dataDir = path.join(userDataPath, 'companies');
@@ -241,6 +256,9 @@ export class DatabaseManager {
       this.activeCompanyDb = null;
     }
 
+    if (path.basename(row.db_file) !== row.db_file || row.db_file.includes('..')) {
+      throw new Error(`Invalid company database filename: ${row.db_file}`);
+    }
     const companyDbPath = path.join(this.dataDir, row.db_file);
     const loaded = loadDbWithRecovery(this.sqlJs, companyDbPath);
     if (loaded.recoveredFrom) {

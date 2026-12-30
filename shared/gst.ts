@@ -5,7 +5,134 @@ export type TaxScheme = 'cgst_sgst' | 'cgst_utgst' | 'igst' | 'none';
 export type CessMode = 'none' | 'percent' | 'per_unit' | 'both';
 export type ExportType = '' | 'export_goods' | 'export_services' | 'sez_unit' | 'sez_developer';
 export type ExportGstMode = '' | 'lut_bond' | 'igst_paid';
-export type NoteReason = 'goods_return' | 'price_correction' | 'qty_correction' | 'tax_adjustment' | 'other';
+export type NoteReason =
+  | 'goods_return'
+  | 'price_correction'
+  | 'qty_correction'
+  | 'tax_adjustment'
+  | 'post_sale_discount'
+  | 'other';
+export type CreditNoteTaxMode = 'gst_tax_adjust' | 'commercial_no_tax';
+
+export interface Section34Evaluation {
+  ruleVersion: 'PRE_2025_10_01' | 'FA2025_2025_10_01' | 'FA2026_2026_11_01';
+  eligible: boolean;
+  ineligibilityReason: string;
+}
+
+export function evaluateSection34Eligibility(params: {
+  noteDate: string;
+  noteReason: NoteReason | '';
+  creditNoteTaxMode: CreditNoteTaxMode;
+  originalSupplyFy?: string;
+  recipientRegistered: boolean;
+  recipientItcReversed?: boolean;
+  itcReversalRef?: string;
+  taxIncidenceNotPassed?: boolean;
+}): Section34Evaluation {
+  const noteDate = params.noteDate;
+  const ruleVersion: Section34Evaluation['ruleVersion'] =
+    noteDate >= '2026-11-01'
+      ? 'FA2026_2026_11_01'
+      : noteDate >= '2025-10-01'
+        ? 'FA2025_2025_10_01'
+        : 'PRE_2025_10_01';
+
+  if (params.creditNoteTaxMode === 'commercial_no_tax') {
+    return {
+      ruleVersion,
+      eligible: false,
+      ineligibilityReason: 'Commercial credit note (no GST adjustment requested).',
+    };
+  }
+
+  // Section 34(2) statutory time limit: 30th November following the end of FY of original supply
+  if (params.originalSupplyFy) {
+    const startYear = Number(params.originalSupplyFy.slice(0, 4));
+    if (Number.isFinite(startYear) && startYear >= 2017) {
+      const nov30Deadline = `${startYear + 2}-11-30`;
+      if (noteDate > nov30Deadline) {
+        return {
+          ruleVersion,
+          eligible: false,
+          ineligibilityReason: `Issued after Section 34(2) statutory deadline (${nov30Deadline}) for FY ${params.originalSupplyFy}.`,
+        };
+      }
+    }
+  }
+
+  if (ruleVersion === 'PRE_2025_10_01') {
+    if (params.noteReason === 'post_sale_discount') {
+      return {
+        ruleVersion,
+        eligible: false,
+        ineligibilityReason:
+          'Prior to 01-10-2025 / 01-11-2026, post-sale discount GST credit notes require pre-supply agreement & invoice linking; use Commercial Credit Note if unlinked.',
+      };
+    }
+    if (!params.taxIncidenceNotPassed) {
+      return {
+        ruleVersion,
+        eligible: false,
+        ineligibilityReason: 'Proviso to Sec. 34(2): confirmation required that tax incidence has not been passed on.',
+      };
+    }
+    return { ruleVersion, eligible: true, ineligibilityReason: '' };
+  }
+
+  if (ruleVersion === 'FA2025_2025_10_01') {
+    if (params.noteReason === 'post_sale_discount') {
+      return {
+        ruleVersion,
+        eligible: false,
+        ineligibilityReason:
+          'Post-sale discount as standalone Sec. 34(1) GST credit-note ground takes effect 01-11-2026 (Finance Act 2026).',
+      };
+    }
+    if (params.recipientRegistered) {
+      if (!params.recipientItcReversed) {
+        return {
+          ruleVersion,
+          eligible: false,
+          ineligibilityReason:
+            'Sec. 34(2) proviso (w.e.f. 01-10-2025): registered recipient ITC reversal confirmation is required.',
+        };
+      }
+      return { ruleVersion, eligible: true, ineligibilityReason: '' };
+    }
+    if (!params.taxIncidenceNotPassed) {
+      return {
+        ruleVersion,
+        eligible: false,
+        ineligibilityReason:
+          'Sec. 34(2) proviso (w.e.f. 01-10-2025): confirmation required that tax incidence was not passed on.',
+      };
+    }
+    return { ruleVersion, eligible: true, ineligibilityReason: '' };
+  }
+
+  // FA2026_2026_11_01: post_sale_discount u/s 15(3)(b) is eligible u/s 34(1), subject to Sec. 34(2)
+  if (params.recipientRegistered) {
+    if (!params.recipientItcReversed) {
+      return {
+        ruleVersion,
+        eligible: false,
+        ineligibilityReason:
+          'Sec. 34(2) proviso & Finance Act 2026: registered recipient must reverse attributable ITC.',
+      };
+    }
+    return { ruleVersion, eligible: true, ineligibilityReason: '' };
+  }
+  if (!params.taxIncidenceNotPassed) {
+    return {
+      ruleVersion,
+      eligible: false,
+      ineligibilityReason:
+        'Sec. 34(2) proviso: confirmation required that tax incidence has not been passed on.',
+    };
+  }
+  return { ruleVersion, eligible: true, ineligibilityReason: '' };
+}
 
 export interface RcmRule {
   id: number;
@@ -43,6 +170,9 @@ export function validateExportSupply(params: {
   exportGstMode: ExportGstMode;
   recipientCountry?: string;
   partyStateCode?: string;
+  exportCurrency?: string;
+  exchangeRate?: number;
+  notDistinctPerson?: boolean;
 }): { valid: boolean; error?: string } {
   if (!params.exportType) return { valid: true };
   if (!params.exportGstMode) {
@@ -52,6 +182,15 @@ export function validateExportSupply(params: {
     const country = (params.recipientCountry || '').trim().toUpperCase();
     if (!country || country === 'IN' || country === 'INDIA') {
       return { valid: false, error: 'Export of goods/services requires a recipient country outside India.' };
+    }
+    if (params.exchangeRate !== undefined && params.exchangeRate <= 0) {
+      return { valid: false, error: 'Exchange rate must be greater than zero for export supplies.' };
+    }
+    if (params.exportType === 'export_services' && params.notDistinctPerson === false) {
+      return {
+        valid: false,
+        error: 'Export of services requires supplier and recipient not to be establishments of a distinct person (Sec. 2(6)(v) IGST Act).',
+      };
     }
   }
   return { valid: true };

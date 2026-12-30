@@ -155,7 +155,7 @@ export function OrdersChallansView({
     setLoading(true);
     try {
       const [txnList, partyList, itemList, taxList, whList] = await Promise.all([
-        window.billingApi.listTransactions([mode]),
+        window.billingApi.listTransactions([mode], { limit: 200, offset: 0 }),
         window.billingApi.listParties(),
         window.billingApi.listItems(),
         window.billingApi.listTaxRates(),
