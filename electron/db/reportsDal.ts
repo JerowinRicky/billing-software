@@ -2248,7 +2248,7 @@ export class ReportsDal {
           db,
           `SELECT COALESCE(SUM(
              CASE
-               WHEN txn_type = 'purchase' THEN (CASE WHEN is_rcm = 1 THEN MAX(0, balance_due_paise - tax_paise - cess_paise) ELSE balance_due_paise END)
+               WHEN txn_type = 'purchase' THEN balance_due_paise
                WHEN txn_type = 'purchase_return' OR (txn_type = 'credit_note' AND note_direction = 'purchase') THEN -balance_due_paise
                WHEN txn_type = 'debit_note' AND note_direction = 'purchase' THEN balance_due_paise
                ELSE 0

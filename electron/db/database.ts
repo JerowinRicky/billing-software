@@ -20,10 +20,13 @@ import { PaymentsDal } from './paymentsDal';
 import {
   atomicSaveDb,
   loadDbWithRecovery,
+  verifySqliteIntegrity,
   type PersistenceFsOps,
 } from './persistence';
 import { GstReportsDal } from './gstReportsDal';
 import { Gstr2bDal } from './gstr2bDal';
+import { ImportDal } from './importDal';
+import { runInTransaction } from './sqlHelpers';
 import { ReportsDal } from './reportsDal';
 import { runCompanyMigrations } from './schema';
 import { queryAll, queryOne } from './sqlHelpers';
@@ -78,10 +81,12 @@ export class DatabaseManager {
   public readonly reports: ReportsDal;
   public readonly gstReports: GstReportsDal;
   public readonly gstr2b: Gstr2bDal;
+  public readonly importer: ImportDal;
   public readonly journal: JournalDal;
   public readonly inventory: InventoryDal;
   public readonly advancedInventory: AdvancedInventoryDal;
   public readonly payments: PaymentsDal;
+  private batchSuppressPersist = false;
 
   private constructor(sqlJs: SqlJsStatic, userDataPath: string) {
     this.journal = new JournalDal(() => this.getDb());
@@ -131,6 +136,14 @@ export class DatabaseManager {
       () => this.getActiveCompany(),
       this.journal
     );
+    this.importer = new ImportDal(
+      () => this.getDb(),
+      (fn) => this.runAtomicBatch(fn),
+      this.masters,
+      this.payments,
+      this.inventory,
+      this.journal
+    );
     this.sqlJs = sqlJs;
     this.dataDir = path.join(userDataPath, 'companies');
     fs.mkdirSync(this.dataDir, { recursive: true });
@@ -169,6 +182,7 @@ export class DatabaseManager {
   }
 
   public persistActiveCompany(): void {
+    if (this.batchSuppressPersist) return;
     if (!this.activeCompanyDb || !this.activeCompanyDbPath) return;
     try {
       atomicSaveDb(this.activeCompanyDb, this.activeCompanyDbPath, this.fsOpsOverride);
@@ -270,6 +284,14 @@ export class DatabaseManager {
     runCompanyMigrations(db, {
       preV3BackupPath: fs.existsSync(companyDbPath) ? `${companyDbPath}.pre_v3.bak` : undefined,
     });
+    db.run(
+      "INSERT INTO app_settings (key, value) VALUES ('company_identity_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      [String(row.id)]
+    );
+    db.run(
+      "INSERT INTO app_settings (key, value) VALUES ('company_identity_name', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      [row.name]
+    );
     atomicSaveDb(db, companyDbPath, this.fsOpsOverride);
 
     this.activeCompanyDb = db;
@@ -688,6 +710,178 @@ export class DatabaseManager {
       db,
       'SELECT id, fy_key, action, reason, created_at FROM period_audit_logs ORDER BY id DESC'
     );
+  }
+
+  public exportBackupToFile(destPath: string): {
+    filePath: string;
+    sizeBytes: number;
+    companyName: string;
+  } {
+    const db = this.getDb();
+    const company = this.getActiveCompany();
+    if (!verifySqliteIntegrity(db)) {
+      throw new Error('Active company database failed integrity check; aborting backup.');
+    }
+    atomicSaveDb(db, destPath, this.fsOpsOverride);
+    const verifyBuf = fs.readFileSync(destPath);
+    const checkDb = new this.sqlJs.Database(verifyBuf);
+    try {
+      if (!verifySqliteIntegrity(checkDb)) {
+        throw new Error('Exported backup file failed post-write integrity verification.');
+      }
+    } finally {
+      checkDb.close();
+    }
+    return {
+      filePath: destPath,
+      sizeBytes: verifyBuf.length,
+      companyName: company.name,
+    };
+  }
+
+  public inspectBackupFile(srcPath: string): {
+    sizeBytes: number;
+    backupCompanyId: string | null;
+    backupCompanyName: string | null;
+    partiesCount: number;
+    itemsCount: number;
+    txnsCount: number;
+    matchesActiveCompany: boolean;
+  } {
+    if (!fs.existsSync(srcPath)) {
+      throw new Error('Selected backup file does not exist.');
+    }
+    const buf = fs.readFileSync(srcPath);
+    if (buf.length === 0) {
+      throw new Error('Selected backup file is empty.');
+    }
+    const bakDb = new this.sqlJs.Database(buf);
+    try {
+      if (!verifySqliteIntegrity(bakDb)) {
+        throw new Error('Backup file failed SQLite integrity_check (corrupted or invalid file).');
+      }
+      const fkIssues = bakDb.exec('PRAGMA foreign_key_check;');
+      if (fkIssues.length > 0 && fkIssues[0].values.length > 0) {
+        throw new Error('Backup file failed SQLite foreign_key_check.');
+      }
+      const requiredTables = ['parties', 'items', 'transactions', 'accounts', 'app_settings'];
+      for (const tbl of requiredTables) {
+        const exists = queryOne<{ name: string }>(
+          bakDb,
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+          [tbl]
+        );
+        if (!exists) {
+          throw new Error(`Invalid VyaparFlow backup: missing required table "${tbl}".`);
+        }
+      }
+      const idRow = queryOne<{ value: string }>(
+        bakDb,
+        "SELECT value FROM app_settings WHERE key = 'company_identity_id'"
+      );
+      const nameRow = queryOne<{ value: string }>(
+        bakDb,
+        "SELECT value FROM app_settings WHERE key = 'company_identity_name'"
+      );
+      const partiesCount = queryOne<{ c: number }>(bakDb, 'SELECT COUNT(*) AS c FROM parties')?.c ?? 0;
+      const itemsCount = queryOne<{ c: number }>(bakDb, 'SELECT COUNT(*) AS c FROM items')?.c ?? 0;
+      const txnsCount = queryOne<{ c: number }>(bakDb, 'SELECT COUNT(*) AS c FROM transactions')?.c ?? 0;
+      const active = this.getActiveCompany();
+      const backupCompanyId = idRow?.value ?? null;
+      const backupCompanyName = nameRow?.value ?? null;
+      const matchesActiveCompany = !backupCompanyId || backupCompanyId === String(active.id);
+      return {
+        sizeBytes: buf.length,
+        backupCompanyId,
+        backupCompanyName,
+        partiesCount,
+        itemsCount,
+        txnsCount,
+        matchesActiveCompany,
+      };
+    } finally {
+      bakDb.close();
+    }
+  }
+
+  public restoreBackupFromFile(
+    srcPath: string,
+    opts?: { allowDifferentCompany?: boolean }
+  ): {
+    restoredFrom: string;
+    safetyBackupPath: string;
+    companyName: string;
+    txnsCount: number;
+  } {
+    const info = this.inspectBackupFile(srcPath);
+    const active = this.getActiveCompany();
+    if (!info.matchesActiveCompany && !opts?.allowDifferentCompany) {
+      throw new Error(
+        `Company mismatch: backup belongs to "${info.backupCompanyName || 'Unknown'}" (ID ${info.backupCompanyId}), ` +
+          `but active company is "${active.name}" (ID ${active.id}). Explicit confirmation is required.`
+      );
+    }
+
+    const activeDb = this.getDb();
+    const activePath = this.activeCompanyDbPath;
+    if (!activePath) {
+      throw new Error('Active company database path is not initialized.');
+    }
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const safetyBackupPath = `${activePath}.pre_restore_${stamp}.bak`;
+    atomicSaveDb(activeDb, safetyBackupPath, this.fsOpsOverride);
+
+    const buf = fs.readFileSync(srcPath);
+    const restoredDb = new this.sqlJs.Database(buf);
+    try {
+      if (!verifySqliteIntegrity(restoredDb)) {
+        throw new Error('Backup failed integrity check during restore.');
+      }
+      restoredDb.run('PRAGMA foreign_keys = ON;');
+      runCompanyMigrations(restoredDb);
+      const fkIssues = restoredDb.exec('PRAGMA foreign_key_check;');
+      if (fkIssues.length > 0 && fkIssues[0].values.length > 0) {
+        throw new Error('Restored database failed foreign_key_check.');
+      }
+      restoredDb.run(
+        "INSERT INTO app_settings (key, value) VALUES ('company_identity_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [String(active.id)]
+      );
+      restoredDb.run(
+        "INSERT INTO app_settings (key, value) VALUES ('company_identity_name', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [active.name]
+      );
+      atomicSaveDb(restoredDb, activePath, this.fsOpsOverride);
+      this.activeCompanyDb?.close();
+      this.activeCompanyDb = restoredDb;
+      return {
+        restoredFrom: srcPath,
+        safetyBackupPath,
+        companyName: active.name,
+        txnsCount: info.txnsCount,
+      };
+    } catch (err) {
+      try {
+        restoredDb.close();
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  public runAtomicBatch<T>(fn: () => T): T {
+    const db = this.getDb();
+    this.batchSuppressPersist = true;
+    let result: T;
+    try {
+      result = runInTransaction(db, fn);
+    } finally {
+      this.batchSuppressPersist = false;
+    }
+    this.persistActiveCompany();
+    return result;
   }
 
   public getDb(): SqlJsDatabase {

@@ -21,7 +21,7 @@ import {
   Warehouse,
   Wrench,
 } from 'lucide-react';
-import type { Company, DashboardSummary, NavSection } from '@shared/types';
+import type { Company, DashboardSummary, DesktopLicenseStatus, NavSection } from '@shared/types';
 import { CompanyModal } from '@src/components/CompanyModal';
 import { CashBankView } from '@src/features/accounting/CashBankView';
 import { PaymentsExpensesView } from '@src/features/billing/PaymentsExpensesView';
@@ -135,17 +135,20 @@ export function App() {
   const [showCompanyModal, setShowCompanyModal] = useState(false);
   const [showQuickSearch, setShowQuickSearch] = useState(false);
   const [quickQuery, setQuickQuery] = useState('');
+  const [licenseStatus, setLicenseStatus] = useState<DesktopLicenseStatus | null>(null);
   const quickInputRef = useRef<HTMLInputElement>(null);
 
   const loadAll = useCallback(async () => {
-    const [companyList, active, dash] = await Promise.all([
+    const [companyList, active, dash, lic] = await Promise.all([
       window.billingApi.listCompanies(),
       window.billingApi.getActiveCompany(),
       window.billingApi.getDashboardSummary(),
+      window.billingApi.getLicenseStatus().catch(() => null),
     ]);
     setCompanies(companyList);
     setActiveCompany(active);
     setSummary(dash);
+    setLicenseStatus(lic);
   }, []);
 
   useEffect(() => {
@@ -308,6 +311,40 @@ export function App() {
           </header>
 
           <main className="content">
+            {licenseStatus &&
+              (licenseStatus.validationMode === 'offline_grace' ||
+                licenseStatus.validationMode === 'expired' ||
+                licenseStatus.validationMode === 'suspended' ||
+                licenseStatus.validationMode === 'revoked' ||
+                licenseStatus.validationMode === 'clock_rollback_detected') && (
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    padding: '8px 14px',
+                    borderRadius: 8,
+                    marginBottom: 12,
+                    fontSize: 13,
+                    background:
+                      licenseStatus.validationMode === 'offline_grace' ? '#fef3c7' : '#fee2e2',
+                    color:
+                      licenseStatus.validationMode === 'offline_grace' ? '#92400e' : '#991b1b',
+                  }}
+                >
+                  <span>
+                    <strong>License ({licenseStatus.validationMode}):</strong>{' '}
+                    {licenseStatus.warningMessage || 'Check subscription status in Settings.'}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setSection('settings')}
+                  >
+                    Manage License
+                  </button>
+                </div>
+              )}
             {section === 'dashboard' ? (
               <DashboardView
                 summary={summary}
@@ -378,7 +415,11 @@ export function App() {
             ) : section === 'gst_reports' ? (
               <GstReportsView currency={activeCompany?.currency || 'INR'} />
             ) : section === 'utilities' ? (
-              <UtilitiesView company={activeCompany} onNavigate={setSection} />
+              <UtilitiesView
+                company={activeCompany}
+                onNavigate={setSection}
+                onDataChanged={() => void loadAll()}
+              />
             ) : (
               <SettingsView />
             )}

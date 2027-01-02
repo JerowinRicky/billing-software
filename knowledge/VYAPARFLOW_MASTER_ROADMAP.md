@@ -593,3 +593,46 @@ Reuse existing tables in [electron/db/schema.ts](file:///C:/Projects/billing/ele
 - **Status:** Completed and documented in [PHASE_10_9_FINAL_RELEASE_READINESS_REPORT.md](file:///C:/Projects/billing/knowledge/PHASE_10_9_FINAL_RELEASE_READINESS_REPORT.md).
 - **Key Changes:** Resolved Phase 10.8 `fsyncMs` double-save accumulation discrepancy via 5x single-`atomicSaveDb()` profiling, added server-side `fromDate`/`toDate` + type filters and full-filtered CSV export to `TransactionsView.tsx`, verified packaged `VyaparFlow.exe` interactive workflows and restart persistence, verified isolated backup/restore + integrity/FK/TB/BS checks, and rebuilt `release/VyaparFlow Setup 0.1.0.exe` (`105,651,173` bytes).
 - **Open Blockers:** Authenticode code signing and clean-machine NSIS install/upgrade/uninstall QA remain `Not Verified`.
+
+
+### Phase 11.0 — Real-World Business Workflow Validation (`Completed 2026-12-30`)
+- **Status:** Completed and documented in [PHASE_11_REAL_WORLD_VALIDATION_REPORT.md](file:///C:/Projects/billing/knowledge/PHASE_11_REAL_WORLD_VALIDATION_REPORT.md).
+- **Key Changes:** Validated end-to-end synthetic Indian business workflows (`Kaveri Traders Pvt Ltd` + `UT Traders` for UTGST) in [phase11_business_workflows.test.cjs](file:///C:/Projects/billing/tests/phase11_business_workflows.test.cjs); discovered and fixed `P11-DEF-01` (RCM AP double-subtraction in `reportsDal.ts`); confirmed zero unexplained AR/AP/Inventory/GST/Trial Balance/Balance Sheet discrepancies.
+- **Open Blockers:** Authenticode code signing and clean-machine NSIS install/upgrade/uninstall QA remain `Not Verified`.
+
+
+### Phase 12.0 — Production Hardening and Release Blocker Closure (`Completed 2026-12-30`)
+- **Status:** Completed and documented in [PHASE_12_PRODUCTION_HARDENING_REPORT.md](file:///C:/Projects/billing/knowledge/PHASE_12_PRODUCTION_HARDENING_REPORT.md).
+- **Key Findings:** Verified `0` unexplained financial discrepancies via independent calculation (`verify_fin_p12.cjs`), verified zero `electron/` log leakage and `%APPDATA%` ACLs, documented SQLCipher vs BitLocker/EFS encryption evaluation (`NOT IMPLEMENTED`), confirmed `NotSigned` Authenticode status (`0` certs in store), and recommended **Controlled Pilot / Internal Distribution Only** (`62/62` tests passing, `0` prod vulnerabilities).
+- **Open Blockers:** Authenticode code signing (`BLOCKED` pending cert) and clean-machine NSIS install/upgrade/uninstall QA (`NOT VERIFIED`) before public external release.
+
+
+### Phase 13.0 — Pilot Readiness Gap Closure and Product Scope Finalization (`Completed 2026-12-30`)
+- **Status:** Completed and documented in [PHASE_13_PILOT_READINESS_REPORT.md](file:///C:/Projects/billing/knowledge/PHASE_13_PILOT_READINESS_REPORT.md).
+- **Key Changes:** Implemented P0 UI-driven Backup & Restore (`UtilitiesView.tsx`, `DatabaseManager.exportBackupToFile`/`inspectBackupFile`/`restoreBackupFromFile`, `BACKUP_*` IPC) with integrity checks, cross-company guard, and pre-restore safety backups (`tests/phase13_backup_restore_ui.test.cjs`); published [PRODUCT_FEATURE_GAP_MATRIX.md](file:///C:/Projects/billing/knowledge/PRODUCT_FEATURE_GAP_MATRIX.md), [PRODUCT_SCOPE_DECISIONS.md](file:///C:/Projects/billing/knowledge/PRODUCT_SCOPE_DECISIONS.md), and P1 designs in [NEXT_PHASE_ROADMAP.md](file:///C:/Projects/billing/knowledge/phase13/NEXT_PHASE_ROADMAP.md).
+- **Recommendation:** Approved for **Phase 14 Controlled Real-Business Pilot**; Authenticode signing and clean-machine NSIS QA remain required before public release.
+
+
+### Phase 14.0 — Controlled Real-Business Pilot (`Operational Package Ready — Live Pilot Pending`)
+- **Status:** Pilot installer packaged (`npx electron-builder --win --x64`) and operational governance logs created in [PHASE_14_CONTROLLED_PILOT_REPORT.md](file:///C:/Projects/billing/knowledge/PHASE_14_CONTROLLED_PILOT_REPORT.md) and `knowledge/phase14/`.
+- **Live Execution Status:** `NOT VERIFIED` / `BLOCKED` (awaiting real business selection, BitLocker-enabled pilot PC provisioning, 2–4 week live transaction/reconciliation execution, and qualified GST professional review).
+
+
+### Phase 14.1 — Real Business Pilot Onboarding & Deployment (`Onboarding Package Ready — Live Execution Pending`)
+- **Status:** Documented in [PHASE_14_1_ONBOARDING_READINESS_REPORT.md](file:///C:/Projects/billing/knowledge/PHASE_14_1_ONBOARDING_READINESS_REPORT.md) with 6 actionable deployment, security, onboarding, backup, daily SOP, and CA GST review checklists under `knowledge/phase14/`.
+- **Readiness Decision:** Technical application is `READY WITH DOCUMENTED LIMITATIONS` (`63/63` tests passing, `VyaparFlow Setup 0.1.0.exe` `105,653,279` bytes); physical pilot onboarding remains `BLOCKED` / `NOT VERIFIED` until a real business owner and dedicated BitLocker-enabled Windows PC are available.
+
+
+### Phase 15.0 — CSV / Excel Import & Data Migration System (`Implemented & Verified`)
+- **Status:** Completed and documented in [PHASE_15_0_IMPORT_WIZARD_REPORT.md](file:///C:/Projects/billing/knowledge/PHASE_15_0_IMPORT_WIZARD_REPORT.md), [IMPORT_FORMAT_SPECIFICATION.md](file:///C:/Projects/billing/knowledge/phase15/IMPORT_FORMAT_SPECIFICATION.md), and [IMPORT_TEST_REPORT.md](file:///C:/Projects/billing/knowledge/phase15/IMPORT_TEST_REPORT.md).
+- **Key Changes:** Implemented `.csv` & `.xlsx` parsing (`importParser.ts`), transactional `ImportDal` (`importDal.ts`) with `SAVEPOINT` nested transaction & single-flush `runAtomicBatch()`, IPC/preload (`IMPORT_*`), 8-step `ImportWizardModal.tsx` in `UtilitiesView.tsx`, and `tests/phase15_import_system.test.cjs` (`64/64` tests passing).
+
+
+### Phase 15.1 — Import System Security & Financial Integrity Hardening (`Implemented & Verified`)
+- **Status:** Completed and documented in [PHASE_15_1_IMPORT_HARDENING_REPORT.md](file:///C:/Projects/billing/knowledge/PHASE_15_1_IMPORT_HARDENING_REPORT.md), [IMPORT_SECURITY_TEST_REPORT.md](file:///C:/Projects/billing/knowledge/phase15/IMPORT_SECURITY_TEST_REPORT.md), and [IMPORT_ACCOUNTING_INTEGRITY_REPORT.md](file:///C:/Projects/billing/knowledge/phase15/IMPORT_ACCOUNTING_INTEGRITY_REPORT.md).
+- **Key Changes:** Uninstalled `exceljs` (resolving `GHSA-2756-j7rr-9464` & `GHSA-w5hq-g745-h8pq` to **`0` prod vulnerabilities**), built zero-dependency native `node:zlib` `.xlsx` parser with ZIP-bomb/XXE/macro/external-formula/row-col-cell limits, added ambiguous duplicate rejection in `importDal.ts`, hardened required-mapping & double-submit guards in `ImportWizardModal.tsx`, and verified `64/64` tests + packaged `VyaparFlow.exe`.
+
+
+### Phase 16.0 — Advanced Bulk Item Management (`Implemented & Verified`)
+- **Status:** Completed and documented in [PHASE_16_0_BULK_ITEM_MANAGEMENT_REPORT.md](file:///C:/Projects/billing/knowledge/PHASE_16_0_BULK_ITEM_MANAGEMENT_REPORT.md), [BULK_ITEM_MANAGEMENT_SPECIFICATION.md](file:///C:/Projects/billing/knowledge/phase16/BULK_ITEM_MANAGEMENT_SPECIFICATION.md), and [BULK_ITEM_TEST_REPORT.md](file:///C:/Projects/billing/knowledge/phase16/BULK_ITEM_TEST_REPORT.md).
+- **Key Changes:** Added additive `items.barcode`/`description`/`is_active`, paginated/filtered `listItemsPage` & `listFilteredItemIds`, `generateItemBarcode()`, atomic `previewBulkItemUpdate`/`executeBulkItemUpdate`, `BulkEditItemsModal.tsx`, bulk toolbar & CSV export/template in `ItemsView.tsx`, and `tests/phase16_bulk_items.test.cjs` (`65/65` tests passing).

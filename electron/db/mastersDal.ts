@@ -13,9 +13,16 @@ import {
 import type {
   AdjustStockInput,
   BalanceType,
+  BulkItemExecuteResult,
+  BulkItemPatch,
+  BulkItemPreviewChange,
+  BulkItemPreviewResult,
+  BulkItemPreviewRow,
+  BulkPriceChange,
   CreateTaxRateInput,
   Item,
   ItemCategory,
+  ItemListFilter,
   ItemType,
   LedgerEntry,
   Party,
@@ -68,6 +75,9 @@ interface ItemRow {
   type: ItemType;
   name: string;
   sku: string;
+  barcode?: string;
+  description?: string;
+  is_active?: number;
   hsn_sac: string;
   category_id: number | null;
   category_name?: string;
@@ -122,6 +132,9 @@ function mapItemRow(r: ItemRow): Item {
     type: r.type,
     name: r.name,
     sku: r.sku,
+    barcode: r.barcode ?? '',
+    description: r.description ?? '',
+    is_active: r.is_active === undefined ? true : r.is_active === 1,
     hsn_sac: r.hsn_sac,
     category_id: r.category_id,
     category_name: r.category_name,
@@ -515,12 +528,31 @@ export class MastersDal {
 
     const db = this.getDb();
     const sku = input.sku?.trim() ?? '';
+    const barcode = input.barcode?.trim() ?? '';
+    const description = input.description?.trim() ?? '';
+    const isActive = input.is_active === undefined ? true : Boolean(input.is_active);
+    if (barcode) {
+      const dupBc = queryOne<{ id: number }>(
+        db,
+        'SELECT id FROM items WHERE LOWER(barcode) = LOWER(?) AND id != ? LIMIT 1',
+        [barcode, input.id ?? 0]
+      );
+      if (dupBc) {
+        throw new Error(`Barcode "${barcode}" is already assigned to another item.`);
+      }
+    }
     const hsnSac = input.hsn_sac?.trim() ?? '';
     if (hsnSac) {
       const hsnCheck = validateHsnSac(hsnSac, input.type, 4);
       if (!hsnCheck.valid) {
         throw new Error(hsnCheck.error);
       }
+    }
+    if ((input.sale_price ?? 0) < 0 || (input.purchase_price ?? 0) < 0) {
+      throw new Error('Item prices cannot be negative.');
+    }
+    if ((input.min_stock ?? 0) < 0) {
+      throw new Error('Reorder level (min stock) cannot be negative.');
     }
     const taxClassification: TaxClassification = input.tax_classification ?? 'taxable';
     const cessMode: CessMode = input.cess_mode ?? 'none';
@@ -561,7 +593,7 @@ export class MastersDal {
 
         db.run(
           `UPDATE items
-           SET type = ?, name = ?, sku = ?, hsn_sac = ?, category_id = ?, unit = ?,
+           SET type = ?, name = ?, sku = ?, barcode = ?, description = ?, is_active = ?, hsn_sac = ?, category_id = ?, unit = ?,
                sale_price_paise = ?, purchase_price_paise = ?, price_tax_mode = ?,
                sale_discount_percent = ?, tax_rate_id = ?,
                opening_stock_milli = ?, min_stock_milli = ?, location = ?,
@@ -572,6 +604,9 @@ export class MastersDal {
             input.type,
             name,
             sku,
+            barcode,
+            description,
+            isActive ? 1 : 0,
             hsnSac,
             input.category_id ?? null,
             input.unit?.trim() || 'PCS',
@@ -636,15 +671,18 @@ export class MastersDal {
       } else {
         db.run(
           `INSERT INTO items (
-            type, name, sku, hsn_sac, category_id, unit, sale_price_paise, purchase_price_paise,
+            type, name, sku, barcode, description, is_active, hsn_sac, category_id, unit, sale_price_paise, purchase_price_paise,
             avg_cost_micros, price_tax_mode, sale_discount_percent, tax_rate_id,
             opening_stock_milli, current_stock_milli, min_stock_milli, location, track_batch_expiry, tax_classification,
             cess_mode, cess_rate_percent, cess_per_unit_paise
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
           [
             input.type,
             name,
             sku,
+            barcode,
+            description,
+            isActive ? 1 : 0,
             hsnSac,
             input.category_id ?? null,
             input.unit?.trim() || 'PCS',
@@ -702,6 +740,304 @@ export class MastersDal {
 
     this.persist();
     return this.getItemById(itemId!);
+  }
+
+  private buildItemFilterWhere(filter?: ItemListFilter): { whereClause: string; params: Array<string | number> } {
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+    const q = filter?.search?.trim().toLowerCase();
+    if (q) {
+      const like = `%${q}%`;
+      where.push(
+        '(LOWER(i.name) LIKE ? OR LOWER(i.sku) LIKE ? OR LOWER(i.barcode) LIKE ? OR LOWER(i.hsn_sac) LIKE ?)'
+      );
+      params.push(like, like, like, like);
+    }
+    if (filter?.type === 'product' || filter?.type === 'service') {
+      where.push('i.type = ?');
+      params.push(filter.type);
+    } else if (filter?.type === 'low') {
+      where.push("i.type = 'product' AND i.current_stock_milli <= i.min_stock_milli");
+    }
+    if (typeof filter?.categoryId === 'number') {
+      where.push('i.category_id = ?');
+      params.push(filter.categoryId);
+    }
+    if (filter?.status === 'active') {
+      where.push('i.is_active = 1');
+    } else if (filter?.status === 'inactive') {
+      where.push('i.is_active = 0');
+    }
+    return {
+      whereClause: where.length > 0 ? `WHERE ${where.join(' AND ')}` : '',
+      params,
+    };
+  }
+
+  public listItemsPage(filter?: ItemListFilter): { rows: Item[]; total: number } {
+    const db = this.getDb();
+    const limit = filter?.limit ?? 100;
+    const offset = filter?.offset ?? 0;
+    if (!Number.isFinite(limit) || limit <= 0 || limit > 5000) {
+      throw new Error('Pagination limit must be between 1 and 5000.');
+    }
+    if (!Number.isFinite(offset) || offset < 0) {
+      throw new Error('Pagination offset must be non-negative.');
+    }
+    const { whereClause, params } = this.buildItemFilterWhere(filter);
+    const totalRow = queryOne<{ cnt: number }>(
+      db,
+      `SELECT COUNT(*) AS cnt FROM items i ${whereClause}`,
+      params
+    );
+    const rows = queryAll<ItemRow>(
+      db,
+      `SELECT i.*, c.name AS category_name, t.name AS tax_rate_name, t.rate_percent AS tax_rate_percent
+       FROM items i
+       LEFT JOIN item_categories c ON c.id = i.category_id
+       LEFT JOIN tax_rates t ON t.id = i.tax_rate_id
+       ${whereClause}
+       ORDER BY i.name COLLATE NOCASE ASC, i.id ASC
+       LIMIT ? OFFSET ?`,
+      [...params, Math.floor(limit), Math.floor(offset)]
+    ).map(mapItemRow);
+    return { rows, total: totalRow?.cnt ?? 0 };
+  }
+
+  public listFilteredItemIds(filter?: ItemListFilter): number[] {
+    const db = this.getDb();
+    const { whereClause, params } = this.buildItemFilterWhere(filter);
+    return queryAll<{ id: number }>(
+      db,
+      `SELECT i.id FROM items i ${whereClause} ORDER BY i.name COLLATE NOCASE ASC, i.id ASC`,
+      params
+    ).map((r) => r.id);
+  }
+
+  public generateItemBarcode(reservedSet?: Set<string>): string {
+    const db = this.getDb();
+    const row = queryOne<{ cnt: number }>(db, 'SELECT COUNT(*) AS cnt FROM items');
+    let seq = (row?.cnt ?? 0) + 1;
+    for (;;) {
+      const candidate = `890${String(seq).padStart(9, '0')}`;
+      const takenInSet = reservedSet?.has(candidate.toLowerCase());
+      const takenInDb = queryOne<{ id: number }>(
+        db,
+        'SELECT id FROM items WHERE LOWER(barcode) = LOWER(?) LIMIT 1',
+        [candidate]
+      );
+      if (!takenInSet && !takenInDb) {
+        reservedSet?.add(candidate.toLowerCase());
+        return candidate;
+      }
+      seq++;
+    }
+  }
+
+  private computeBulkPrice(current: number, change: BulkPriceChange): number {
+    if (!Number.isFinite(change.value)) {
+      throw new Error('Price adjustment value must be a valid number.');
+    }
+    if (change.mode === 'set') return Number(change.value.toFixed(2));
+    if (change.mode === 'percent_inc') return Number((current * (1 + change.value / 100)).toFixed(2));
+    return Number((current * (1 - change.value / 100)).toFixed(2));
+  }
+
+  public previewBulkItemUpdate(itemIds: number[], patch: BulkItemPatch): BulkItemPreviewResult {
+    const db = this.getDb();
+    const uniqueIds = Array.from(new Set(itemIds.filter((id) => Number.isInteger(id) && id > 0)));
+    if (uniqueIds.length === 0) {
+      throw new Error('Select at least one item for bulk update.');
+    }
+
+    const taxRates = this.listTaxRates();
+    const categories = this.listCategories();
+    const reservedBarcodes = new Set<string>();
+    const previewRows: BulkItemPreviewRow[] = [];
+    let validCount = 0;
+    let errorCount = 0;
+
+    for (const id of uniqueIds) {
+      const item = queryOne<ItemRow>(
+        db,
+        `SELECT i.*, c.name AS category_name, t.name AS tax_rate_name, t.rate_percent AS tax_rate_percent
+         FROM items i
+         LEFT JOIN item_categories c ON c.id = i.category_id
+         LEFT JOIN tax_rates t ON t.id = i.tax_rate_id
+         WHERE i.id = ?`,
+        [id]
+      );
+      if (!item) {
+        errorCount++;
+        previewRows.push({ itemId: id, itemName: `#${id}`, changes: [], errors: [`Item #${id} not found.`] });
+        continue;
+      }
+      const mapped = mapItemRow(item);
+      const changes: BulkItemPreviewChange[] = [];
+      const errors: string[] = [];
+
+      if (patch.sale_price !== undefined) {
+        const next = this.computeBulkPrice(mapped.sale_price, patch.sale_price);
+        if (next < 0) errors.push(`Selling price cannot be negative (${next}).`);
+        else if (next !== mapped.sale_price) {
+          changes.push({ field: 'Selling Price', current: String(mapped.sale_price), proposed: String(next) });
+        }
+      }
+      if (patch.purchase_price !== undefined) {
+        const next = this.computeBulkPrice(mapped.purchase_price, patch.purchase_price);
+        if (next < 0) errors.push(`Purchase price cannot be negative (${next}).`);
+        else if (next !== mapped.purchase_price) {
+          changes.push({ field: 'Purchase Price', current: String(mapped.purchase_price), proposed: String(next) });
+        }
+      }
+      if (patch.tax_rate_id !== undefined) {
+        if (patch.tax_rate_id !== null && !taxRates.some((t) => t.id === patch.tax_rate_id)) {
+          errors.push(`Invalid tax rate ID ${patch.tax_rate_id}.`);
+        } else if (patch.tax_rate_id !== mapped.tax_rate_id) {
+          const nextTax = taxRates.find((t) => t.id === patch.tax_rate_id);
+          changes.push({
+            field: 'Tax Rate',
+            current: mapped.tax_rate_name || 'None',
+            proposed: nextTax ? nextTax.name : 'None',
+          });
+        }
+      }
+      if (patch.hsn_sac !== undefined) {
+        const hsn = patch.hsn_sac.trim();
+        if (hsn) {
+          const hRes = validateHsnSac(hsn, mapped.type, 4);
+          if (!hRes.valid) errors.push(hRes.error || `Invalid HSN/SAC "${hsn}".`);
+        }
+        if (hsn !== mapped.hsn_sac) {
+          changes.push({ field: 'HSN/SAC', current: mapped.hsn_sac || '-', proposed: hsn || '-' });
+        }
+      }
+      if (patch.category_id !== undefined) {
+        if (patch.category_id !== null && !categories.some((c) => c.id === patch.category_id)) {
+          errors.push(`Invalid category ID ${patch.category_id}.`);
+        } else if (patch.category_id !== mapped.category_id) {
+          const nextCat = categories.find((c) => c.id === patch.category_id);
+          changes.push({
+            field: 'Category',
+            current: mapped.category_name || 'None',
+            proposed: nextCat ? nextCat.name : 'None',
+          });
+        }
+      }
+      if (patch.unit !== undefined) {
+        const u = patch.unit.trim();
+        if (!u) errors.push('Unit cannot be empty.');
+        else if (u !== mapped.unit) changes.push({ field: 'Unit', current: mapped.unit, proposed: u });
+      }
+      if (patch.is_active !== undefined && patch.is_active !== mapped.is_active) {
+        changes.push({
+          field: 'Status',
+          current: mapped.is_active ? 'Active' : 'Inactive',
+          proposed: patch.is_active ? 'Active' : 'Inactive',
+        });
+      }
+      if (patch.min_stock !== undefined) {
+        if (!Number.isFinite(patch.min_stock) || patch.min_stock < 0) {
+          errors.push('Reorder level cannot be negative.');
+        } else if (patch.min_stock !== mapped.min_stock) {
+          changes.push({ field: 'Reorder Level', current: String(mapped.min_stock), proposed: String(patch.min_stock) });
+        }
+      }
+      if (patch.barcode !== undefined) {
+        const bc = patch.barcode.trim();
+        if (bc && uniqueIds.length > 1) {
+          errors.push('Cannot assign the same explicit barcode to multiple items.');
+        } else if (bc) {
+          const dup = queryOne<{ id: number }>(
+            db,
+            'SELECT id FROM items WHERE LOWER(barcode) = LOWER(?) AND id != ? LIMIT 1',
+            [bc, mapped.id]
+          );
+          if (dup || reservedBarcodes.has(bc.toLowerCase())) {
+            errors.push(`Duplicate barcode "${bc}".`);
+          } else {
+            reservedBarcodes.add(bc.toLowerCase());
+          }
+        }
+        if (bc !== mapped.barcode) {
+          changes.push({ field: 'Barcode', current: mapped.barcode || '-', proposed: bc || '-' });
+        }
+      } else if (patch.generate_missing_barcodes && !mapped.barcode) {
+        const gen = this.generateItemBarcode(reservedBarcodes);
+        changes.push({ field: 'Barcode', current: '-', proposed: gen });
+      }
+      if (patch.description !== undefined) {
+        const desc = patch.description.trim();
+        if (desc !== mapped.description) {
+          changes.push({ field: 'Description', current: mapped.description || '-', proposed: desc || '-' });
+        }
+      }
+
+      if (errors.length > 0) errorCount++;
+      else validCount++;
+      previewRows.push({ itemId: mapped.id, itemName: mapped.name, changes, errors });
+    }
+
+    return {
+      totalSelected: uniqueIds.length,
+      validCount,
+      errorCount,
+      rows: previewRows,
+    };
+  }
+
+  public executeBulkItemUpdate(itemIds: number[], patch: BulkItemPatch): BulkItemExecuteResult {
+    const preview = this.previewBulkItemUpdate(itemIds, patch);
+    if (preview.errorCount > 0) {
+      const firstErr = preview.rows.find((r) => r.errors.length > 0);
+      throw new Error(`Bulk update aborted: ${firstErr?.itemName}: ${firstErr?.errors[0]}`);
+    }
+
+    const db = this.getDb();
+    let updatedCount = 0;
+    let skippedCount = 0;
+
+    runInTransaction(db, () => {
+      for (const row of preview.rows) {
+        if (row.changes.length === 0) {
+          skippedCount++;
+          continue;
+        }
+        const existing = this.getItemById(row.itemId);
+        const nextSale =
+          patch.sale_price !== undefined ? this.computeBulkPrice(existing.sale_price, patch.sale_price) : existing.sale_price;
+        const nextPurchase =
+          patch.purchase_price !== undefined
+            ? this.computeBulkPrice(existing.purchase_price, patch.purchase_price)
+            : existing.purchase_price;
+        const barcodeChange = row.changes.find((c) => c.field === 'Barcode');
+        const nextBarcode = barcodeChange ? (barcodeChange.proposed === '-' ? '' : barcodeChange.proposed) : existing.barcode;
+
+        db.run(
+          `UPDATE items
+           SET sale_price_paise = ?, purchase_price_paise = ?, tax_rate_id = ?, hsn_sac = ?,
+               category_id = ?, unit = ?, is_active = ?, min_stock_milli = ?, barcode = ?, description = ?
+           WHERE id = ?`,
+          [
+            toPaise(nextSale),
+            toPaise(nextPurchase),
+            patch.tax_rate_id !== undefined ? patch.tax_rate_id : existing.tax_rate_id,
+            patch.hsn_sac !== undefined ? patch.hsn_sac.trim() : existing.hsn_sac,
+            patch.category_id !== undefined ? patch.category_id : existing.category_id,
+            patch.unit !== undefined ? patch.unit.trim() : existing.unit,
+            patch.is_active !== undefined ? (patch.is_active ? 1 : 0) : existing.is_active ? 1 : 0,
+            patch.min_stock !== undefined ? toMilli(patch.min_stock) : toMilli(existing.min_stock),
+            nextBarcode,
+            patch.description !== undefined ? patch.description.trim() : existing.description,
+            existing.id,
+          ]
+        );
+        updatedCount++;
+      }
+    });
+
+    this.persist();
+    return { updatedCount, skippedCount };
   }
 
   public deleteItem(itemId: number): void {

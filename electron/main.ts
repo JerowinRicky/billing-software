@@ -2,9 +2,11 @@ import { app, BrowserWindow } from 'electron';
 import path from 'node:path';
 import { DatabaseManager } from './db/database';
 import { registerIpcHandlers } from './ipc/registerHandlers';
+import { DesktopLicensingManager } from './licensing/licensingManager';
 
 let mainWindow: BrowserWindow | null = null;
 let dbManager: DatabaseManager | null = null;
+let licensingManager: DesktopLicensingManager | null = null;
 
 function createMainWindow(): void {
   mainWindow = new BrowserWindow({
@@ -47,8 +49,13 @@ function createMainWindow(): void {
 }
 
 app.whenReady().then(async () => {
-  dbManager = await DatabaseManager.create(app.getPath('userData'));
-  registerIpcHandlers(dbManager);
+  const userDataDir = app.getPath('userData');
+  dbManager = await DatabaseManager.create(userDataDir);
+  licensingManager = new DesktopLicensingManager(userDataDir, {
+    appVersion: app.getVersion(),
+  });
+  registerIpcHandlers(dbManager, licensingManager);
+  void licensingManager.initialize();
   createMainWindow();
 
   app.on('activate', () => {

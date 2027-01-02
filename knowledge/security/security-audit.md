@@ -25,6 +25,8 @@
 ## 5. Secrets & Credentials
 - No hardcoded API keys, GSTN credentials, or tokens found in `electron/` or `src/`.
 
-## 6. Phase 10.9 Verification (`2026-12-30`)
+## 6. Phase 10.9 & Phase 12.0 Verification (`2026-12-30`)
 - Verified `sanitizeExportFilename()` (`../../evil\name?.csv` -> `name_.csv`), corrupted SQLite rejection in `loadDbWithRecovery()`, and `db_file` path-traversal rejection (`../evil.sqlite`) in `tests/phase10_9_release_readiness.test.cjs`.
+- Verified `0` `console.log`/`warn`/`error` calls in `electron/` (no PII/financial log leakage) and `%APPDATA%` ACLs (`SYSTEM`, `Administrators`, `Administrator` Full Control only).
+- Verified `Get-AuthenticodeSignature`: `VyaparFlow.exe` and `VyaparFlow Setup 0.1.0.exe` are `NotSigned` (`0` code-signing certs in Windows stores).
 - Verified `npm audit --omit=dev --json` continues to report `0` vulnerabilities across `38` production dependencies.

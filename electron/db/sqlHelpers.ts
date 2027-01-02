@@ -26,14 +26,37 @@ export function lastInsertId(db: SqlJsDatabase): number {
   return row ? Number(row.id) : 0;
 }
 
+const txDepth = new WeakMap<SqlJsDatabase, number>();
+
 export function runInTransaction<T>(db: SqlJsDatabase, fn: () => T): T {
-  db.run('BEGIN TRANSACTION;');
+  const depth = txDepth.get(db) ?? 0;
+  if (depth === 0) {
+    db.run('BEGIN TRANSACTION;');
+    txDepth.set(db, 1);
+    try {
+      const result = fn();
+      db.run('COMMIT;');
+      return result;
+    } catch (err) {
+      db.run('ROLLBACK;');
+      throw err;
+    } finally {
+      txDepth.delete(db);
+    }
+  }
+
+  const sp = `sp_${depth}`;
+  db.run(`SAVEPOINT ${sp};`);
+  txDepth.set(db, depth + 1);
   try {
     const result = fn();
-    db.run('COMMIT;');
+    db.run(`RELEASE SAVEPOINT ${sp};`);
     return result;
   } catch (err) {
-    db.run('ROLLBACK;');
+    db.run(`ROLLBACK TO SAVEPOINT ${sp};`);
+    db.run(`RELEASE SAVEPOINT ${sp};`);
     throw err;
+  } finally {
+    txDepth.set(db, depth);
   }
 }

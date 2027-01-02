@@ -1591,7 +1591,12 @@ function runCompanyMigrations(db, options) {
             throw err;
         }
     }
-    // Performance indexes for large-scale transaction, line-item, and ledger queries
+    // Performance indexes & additive item master columns (backward-compatible)
+    ensureColumn(db, 'items', 'barcode', "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(db, 'items', 'description', "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(db, 'items', 'is_active', 'INTEGER NOT NULL DEFAULT 1');
+    db.run('CREATE INDEX IF NOT EXISTS idx_items_barcode ON items(barcode);');
+    db.run('CREATE INDEX IF NOT EXISTS idx_items_name ON items(name);');
     db.run('CREATE INDEX IF NOT EXISTS idx_txn_date ON transactions(txn_date);');
     db.run('CREATE INDEX IF NOT EXISTS idx_txn_items_txn ON transaction_items(transaction_id);');
     db.run('CREATE INDEX IF NOT EXISTS idx_ledger_txn ON ledger_entries(transaction_id);');

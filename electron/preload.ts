@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  ActivateDesktopLicenseInput,
   AdjustStockInput,
   AllocateAdvanceInput,
   AppSettings,
@@ -51,6 +52,11 @@ const IPC_CHANNELS = {
   ITEM_SAVE: 'item:save',
   ITEM_DELETE: 'item:delete',
   ITEM_ASSIGN_CODE: 'item:assignCode',
+  ITEM_LIST_PAGE: 'item:listPage',
+  ITEM_LIST_FILTERED_IDS: 'item:listFilteredIds',
+  ITEM_GENERATE_BARCODE: 'item:generateBarcode',
+  ITEM_BULK_PREVIEW: 'item:bulkPreview',
+  ITEM_BULK_EXECUTE: 'item:bulkExecute',
   ITEM_ADJUST_STOCK: 'item:adjustStock',
   ITEM_STOCK_MOVEMENTS: 'item:stockMovements',
   TXN_LIST: 'txn:list',
@@ -67,6 +73,12 @@ const IPC_CHANNELS = {
   TXN_RETURN_CONTEXT: 'txn:returnContext',
   PRINT_EXPORT_PDF: 'print:exportPdf',
   EXPORT_CSV: 'export:csv',
+  BACKUP_EXPORT: 'backup:export',
+  BACKUP_PICK_AND_INSPECT: 'backup:pickAndInspect',
+  BACKUP_RESTORE: 'backup:restore',
+  IMPORT_PICK_AND_PARSE: 'import:pickAndParse',
+  IMPORT_VALIDATE: 'import:validate',
+  IMPORT_EXECUTE: 'import:execute',
   REPORT_DAYBOOK: 'report:daybook',
   REPORT_STOCK_SUMMARY: 'report:stockSummary',
   REPORT_GST: 'report:gst',
@@ -132,6 +144,10 @@ const IPC_CHANNELS = {
   GST_CASH_DEPOSIT_LIST: 'gstCash:depositList',
   GST_CASH_DEPOSIT_REVERSE: 'gstCash:depositReverse',
   GST_CASH_BALANCE: 'gstCash:balance',
+  LICENSE_GET_STATUS: 'license:getStatus',
+  LICENSE_ACTIVATE: 'license:activate',
+  LICENSE_REFRESH: 'license:refresh',
+  LICENSE_DEACTIVATE: 'license:deactivate',
   RCM_OFFSET: 'rcm:offset',
   GST_RETURN_PREPARE: 'gstReturn:prepare',
   GST_RETURN_LIST: 'gstReturn:list',
@@ -188,6 +204,14 @@ const billingApi: BillingApi = {
   saveItem: (input: SaveItemInput) => ipcRenderer.invoke(IPC_CHANNELS.ITEM_SAVE, input),
   deleteItem: (itemId: number) => ipcRenderer.invoke(IPC_CHANNELS.ITEM_DELETE, itemId),
   assignItemCode: () => ipcRenderer.invoke(IPC_CHANNELS.ITEM_ASSIGN_CODE),
+  listItemsPage: (filter?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.ITEM_LIST_PAGE, filter),
+  listFilteredItemIds: (filter?: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.ITEM_LIST_FILTERED_IDS, filter),
+  generateItemBarcode: () => ipcRenderer.invoke(IPC_CHANNELS.ITEM_GENERATE_BARCODE),
+  previewBulkItemUpdate: (itemIds: number[], patch: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.ITEM_BULK_PREVIEW, itemIds, patch),
+  executeBulkItemUpdate: (itemIds: number[], patch: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.ITEM_BULK_EXECUTE, itemIds, patch),
   adjustStock: (input: AdjustStockInput) =>
     ipcRenderer.invoke(IPC_CHANNELS.ITEM_ADJUST_STOCK, input),
   getStockMovements: (itemId: number) =>
@@ -218,6 +242,13 @@ const billingApi: BillingApi = {
     ipcRenderer.invoke(IPC_CHANNELS.PRINT_EXPORT_PDF, suggestedName),
   exportCsvFile: (suggestedName: string, csvContent: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.EXPORT_CSV, suggestedName, csvContent),
+  exportBackup: () => ipcRenderer.invoke(IPC_CHANNELS.BACKUP_EXPORT),
+  pickAndInspectBackup: () => ipcRenderer.invoke(IPC_CHANNELS.BACKUP_PICK_AND_INSPECT),
+  restoreBackup: (filePath: string, opts?: { allowDifferentCompany?: boolean }) =>
+    ipcRenderer.invoke(IPC_CHANNELS.BACKUP_RESTORE, filePath, opts),
+  pickAndParseImportFile: () => ipcRenderer.invoke(IPC_CHANNELS.IMPORT_PICK_AND_PARSE),
+  validateImportRows: (input: unknown) => ipcRenderer.invoke(IPC_CHANNELS.IMPORT_VALIDATE, input),
+  executeImport: (input: unknown) => ipcRenderer.invoke(IPC_CHANNELS.IMPORT_EXECUTE, input),
   getDaybookReport: (filter: ReportFilter) =>
     ipcRenderer.invoke(IPC_CHANNELS.REPORT_DAYBOOK, filter),
   getStockSummaryReport: (filter?: ReportFilter) =>
@@ -407,6 +438,12 @@ const billingApi: BillingApi = {
     ipcRenderer.invoke(IPC_CHANNELS.GST2B_LIST_CLAIMS, reconId),
   getItcAccountingReconciliation: (periodKey?: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.GST2B_ITC_ACCOUNTING_RECON, periodKey),
+  getLicenseStatus: () => ipcRenderer.invoke(IPC_CHANNELS.LICENSE_GET_STATUS),
+  activateLicense: (input: ActivateDesktopLicenseInput) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LICENSE_ACTIVATE, input),
+  refreshLicense: () => ipcRenderer.invoke(IPC_CHANNELS.LICENSE_REFRESH),
+  deactivateLicense: (reason?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LICENSE_DEACTIVATE, reason),
 };
 
 contextBridge.exposeInMainWorld('billingApi', billingApi);

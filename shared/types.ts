@@ -173,6 +173,9 @@ export interface Item {
   type: ItemType;
   name: string;
   sku: string;
+  barcode: string;
+  description: string;
+  is_active: boolean;
   hsn_sac: string;
   category_id: number | null;
   category_name?: string;
@@ -202,6 +205,9 @@ export interface SaveItemInput {
   type: ItemType;
   name: string;
   sku?: string;
+  barcode?: string;
+  description?: string;
+  is_active?: boolean;
   hsn_sac?: string;
   category_id?: number | null;
   unit?: string;
@@ -222,6 +228,59 @@ export interface SaveItemInput {
   cess_per_unit?: number;
 }
 
+export interface ItemListFilter {
+  limit?: number;
+  offset?: number;
+  search?: string;
+  type?: 'all' | 'product' | 'service' | 'low';
+  categoryId?: number | null;
+  status?: 'all' | 'active' | 'inactive';
+}
+
+export interface BulkPriceChange {
+  mode: 'set' | 'percent_inc' | 'percent_dec';
+  value: number;
+}
+
+export interface BulkItemPatch {
+  sale_price?: BulkPriceChange;
+  purchase_price?: BulkPriceChange;
+  tax_rate_id?: number | null;
+  hsn_sac?: string;
+  category_id?: number | null;
+  unit?: string;
+  is_active?: boolean;
+  min_stock?: number;
+  barcode?: string;
+  generate_missing_barcodes?: boolean;
+  description?: string;
+}
+
+export interface BulkItemPreviewChange {
+  field: string;
+  current: string;
+  proposed: string;
+}
+
+export interface BulkItemPreviewRow {
+  itemId: number;
+  itemName: string;
+  changes: BulkItemPreviewChange[];
+  errors: string[];
+}
+
+export interface BulkItemPreviewResult {
+  totalSelected: number;
+  validCount: number;
+  errorCount: number;
+  rows: BulkItemPreviewRow[];
+}
+
+export interface BulkItemExecuteResult {
+  updatedCount: number;
+  skippedCount: number;
+}
+
 export interface AdjustStockInput {
   item_id: number;
   qty_delta: number;
@@ -239,6 +298,15 @@ export interface StockMovement {
   movement_date: string;
   reason: string;
 }
+
+import type { ActivateDesktopLicenseInput, DesktopLicenseStatus } from './licensing';
+export type {
+  ActivateDesktopLicenseInput,
+  DesktopLicenseLimits,
+  DesktopLicenseStatus,
+  LicenseActivationStatus,
+  LicenseValidationMode,
+} from './licensing';
 
 export type TxnType =
   | 'sale'
@@ -1372,6 +1440,11 @@ export interface BillingApi {
   saveItem: (input: SaveItemInput) => Promise<Item>;
   deleteItem: (itemId: number) => Promise<void>;
   assignItemCode: () => Promise<string>;
+  listItemsPage: (filter?: ItemListFilter) => Promise<{ rows: Item[]; total: number }>;
+  listFilteredItemIds: (filter?: ItemListFilter) => Promise<number[]>;
+  generateItemBarcode: () => Promise<string>;
+  previewBulkItemUpdate: (itemIds: number[], patch: BulkItemPatch) => Promise<BulkItemPreviewResult>;
+  executeBulkItemUpdate: (itemIds: number[], patch: BulkItemPatch) => Promise<BulkItemExecuteResult>;
   adjustStock: (input: AdjustStockInput) => Promise<Item>;
   getStockMovements: (itemId: number) => Promise<StockMovement[]>;
   listTransactions: (txnTypes?: TxnType[], opts?: { limit?: number; offset?: number; search?: string; fromDate?: string; toDate?: string }) => Promise<Transaction[]>;
@@ -1391,6 +1464,45 @@ export interface BillingApi {
     suggestedName: string,
     csvContent: string
   ) => Promise<{ saved: boolean; filePath?: string }>;
+  exportBackup: () => Promise<{ saved: boolean; filePath?: string; sizeBytes?: number; companyName?: string }>;
+  pickAndInspectBackup: () => Promise<{
+    canceled: boolean;
+    filePath?: string;
+    info?: {
+      sizeBytes: number;
+      backupCompanyId: string | null;
+      backupCompanyName: string | null;
+      partiesCount: number;
+      itemsCount: number;
+      txnsCount: number;
+      matchesActiveCompany: boolean;
+    };
+  }>;
+  restoreBackup: (
+    filePath: string,
+    opts?: { allowDifferentCompany?: boolean }
+  ) => Promise<{
+    restoredFrom: string;
+    safetyBackupPath: string;
+    companyName: string;
+    txnsCount: number;
+  }>;
+  pickAndParseImportFile: () => Promise<{
+    canceled: boolean;
+    file?: ImportParsedFile;
+  }>;
+  validateImportRows: (input: {
+    entityType: ImportEntityType;
+    rows: Array<Record<string, string>>;
+    mapping: Record<string, string>;
+    duplicateStrategy: ImportDuplicateStrategy;
+  }) => Promise<ImportPreviewResult>;
+  executeImport: (input: {
+    entityType: ImportEntityType;
+    rows: Array<Record<string, string>>;
+    mapping: Record<string, string>;
+    duplicateStrategy: ImportDuplicateStrategy;
+  }) => Promise<ImportExecuteResult>;
   getDaybookReport: (filter: ReportFilter) => Promise<Transaction[]>;
   getStockSummaryReport: (filter?: ReportFilter) => Promise<StockSummaryRow[]>;
   getGstReport: (filter: DateRangeFilter) => Promise<GstSummaryReport>;
@@ -1584,4 +1696,49 @@ export interface BillingApi {
   }) => Promise<Gst2bReconciliationSummary>;
   listGstr2bItcClaims: (reconId: number) => Promise<Gst2bItcClaimEntry[]>;
   getItcAccountingReconciliation: (periodKey?: string) => Promise<ItcAccountingReconciliationReport>;
+  getLicenseStatus: () => Promise<DesktopLicenseStatus>;
+  activateLicense: (input: ActivateDesktopLicenseInput) => Promise<DesktopLicenseStatus>;
+  refreshLicense: () => Promise<DesktopLicenseStatus>;
+  deactivateLicense: (reason?: string) => Promise<DesktopLicenseStatus>;
+}
+
+export type ImportEntityType = 'parties' | 'items' | 'opening_balances';
+
+export type ImportDuplicateStrategy = 'skip' | 'update_safe' | 'new_only';
+
+export interface ImportParsedFile {
+  filePath: string;
+  fileName: string;
+  format: 'csv' | 'xlsx';
+  headers: string[];
+  duplicateHeaders: string[];
+  rows: Array<Record<string, string>>;
+  totalRows: number;
+}
+
+export interface ImportRowValidation {
+  rowNumber: number;
+  status: 'valid' | 'invalid' | 'duplicate';
+  errors: string[];
+  duplicateOf?: string;
+  normalized: Record<string, unknown>;
+}
+
+export interface ImportPreviewResult {
+  totalRows: number;
+  validRows: number;
+  invalidRows: number;
+  duplicateRows: number;
+  rows: ImportRowValidation[];
+}
+
+export interface ImportExecuteResult {
+  totalRows: number;
+  validRows: number;
+  invalidRows: number;
+  duplicateRows: number;
+  importedRows: number;
+  updatedRows: number;
+  skippedRows: number;
+  errors: Array<{ rowNumber: number; message: string }>;
 }

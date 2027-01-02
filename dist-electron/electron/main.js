@@ -7,8 +7,10 @@ const electron_1 = require("electron");
 const node_path_1 = __importDefault(require("node:path"));
 const database_1 = require("./db/database");
 const registerHandlers_1 = require("./ipc/registerHandlers");
+const licensingManager_1 = require("./licensing/licensingManager");
 let mainWindow = null;
 let dbManager = null;
+let licensingManager = null;
 function createMainWindow() {
     mainWindow = new electron_1.BrowserWindow({
         width: 1280,
@@ -47,8 +49,13 @@ function createMainWindow() {
     });
 }
 electron_1.app.whenReady().then(async () => {
-    dbManager = await database_1.DatabaseManager.create(electron_1.app.getPath('userData'));
-    (0, registerHandlers_1.registerIpcHandlers)(dbManager);
+    const userDataDir = electron_1.app.getPath('userData');
+    dbManager = await database_1.DatabaseManager.create(userDataDir);
+    licensingManager = new licensingManager_1.DesktopLicensingManager(userDataDir, {
+        appVersion: electron_1.app.getVersion(),
+    });
+    (0, registerHandlers_1.registerIpcHandlers)(dbManager, licensingManager);
+    void licensingManager.initialize();
     createMainWindow();
     electron_1.app.on('activate', () => {
         if (electron_1.BrowserWindow.getAllWindows().length === 0) {

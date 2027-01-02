@@ -17,9 +17,11 @@ const paymentsDal_1 = require("./paymentsDal");
 const persistence_1 = require("./persistence");
 const gstReportsDal_1 = require("./gstReportsDal");
 const gstr2bDal_1 = require("./gstr2bDal");
+const importDal_1 = require("./importDal");
+const sqlHelpers_1 = require("./sqlHelpers");
 const reportsDal_1 = require("./reportsDal");
 const schema_1 = require("./schema");
-const sqlHelpers_1 = require("./sqlHelpers");
+const sqlHelpers_2 = require("./sqlHelpers");
 const transactionsDal_1 = require("./transactionsDal");
 function mapCompanyRow(row) {
     const state = (0, gst_1.getStateByCode)(row.state_code);
@@ -49,10 +51,12 @@ class DatabaseManager {
     reports;
     gstReports;
     gstr2b;
+    importer;
     journal;
     inventory;
     advancedInventory;
     payments;
+    batchSuppressPersist = false;
     constructor(sqlJs, userDataPath) {
         this.journal = new journalDal_1.JournalDal(() => this.getDb());
         this.inventory = new inventoryDal_1.InventoryDal(() => this.getDb(), () => this.persistActiveCompany(), this.journal);
@@ -63,6 +67,7 @@ class DatabaseManager {
         this.reports = new reportsDal_1.ReportsDal(() => this.getDb(), () => this.getActiveCompany());
         this.gstReports = new gstReportsDal_1.GstReportsDal(() => this.getDb(), () => this.persistActiveCompany(), () => this.getActiveCompany());
         this.gstr2b = new gstr2bDal_1.Gstr2bDal(() => this.getDb(), () => this.persistActiveCompany(), () => this.getActiveCompany(), this.journal);
+        this.importer = new importDal_1.ImportDal(() => this.getDb(), (fn) => this.runAtomicBatch(fn), this.masters, this.payments, this.inventory, this.journal);
         this.sqlJs = sqlJs;
         this.dataDir = node_path_1.default.join(userDataPath, 'companies');
         node_fs_1.default.mkdirSync(this.dataDir, { recursive: true });
@@ -91,6 +96,8 @@ class DatabaseManager {
         (0, persistence_1.atomicSaveDb)(this.registryDb, this.registryPath, this.fsOpsOverride);
     }
     persistActiveCompany() {
+        if (this.batchSuppressPersist)
+            return;
         if (!this.activeCompanyDb || !this.activeCompanyDbPath)
             return;
         try {
@@ -122,7 +129,7 @@ class DatabaseManager {
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
     `);
-        const regCols = (0, sqlHelpers_1.queryAll)(this.registryDb, 'PRAGMA table_info(companies);').map((c) => c.name);
+        const regCols = (0, sqlHelpers_2.queryAll)(this.registryDb, 'PRAGMA table_info(companies);').map((c) => c.name);
         if (!regCols.includes('gst_registration_type')) {
             this.registryDb.exec("ALTER TABLE companies ADD COLUMN gst_registration_type TEXT NOT NULL DEFAULT 'regular';");
         }
@@ -138,7 +145,7 @@ class DatabaseManager {
         if (!regCols.includes('gst_registration_status')) {
             this.registryDb.exec("ALTER TABLE companies ADD COLUMN gst_registration_status TEXT NOT NULL DEFAULT 'active';");
         }
-        const countRow = (0, sqlHelpers_1.queryOne)(this.registryDb, 'SELECT COUNT(*) AS cnt FROM companies');
+        const countRow = (0, sqlHelpers_2.queryOne)(this.registryDb, 'SELECT COUNT(*) AS cnt FROM companies');
         if (!countRow || countRow.cnt === 0) {
             this.registryDb.run(`INSERT INTO companies (name, state_code, currency, fy_start, db_file, is_active)
          VALUES (?, ?, ?, ?, ?, 1)`, ['My Business', '29', 'INR', '2026-04-01', 'company_default.sqlite']);
@@ -146,9 +153,9 @@ class DatabaseManager {
         this.persistRegistry();
     }
     openActiveCompany() {
-        let row = (0, sqlHelpers_1.queryOne)(this.registryDb, 'SELECT * FROM companies WHERE is_active = 1 LIMIT 1');
+        let row = (0, sqlHelpers_2.queryOne)(this.registryDb, 'SELECT * FROM companies WHERE is_active = 1 LIMIT 1');
         if (!row) {
-            row = (0, sqlHelpers_1.queryOne)(this.registryDb, 'SELECT * FROM companies ORDER BY id ASC LIMIT 1');
+            row = (0, sqlHelpers_2.queryOne)(this.registryDb, 'SELECT * FROM companies ORDER BY id ASC LIMIT 1');
             if (row) {
                 this.registryDb.run('UPDATE companies SET is_active = 1 WHERE id = ?', [row.id]);
                 row.is_active = 1;
@@ -176,13 +183,15 @@ class DatabaseManager {
         (0, schema_1.runCompanyMigrations)(db, {
             preV3BackupPath: node_fs_1.default.existsSync(companyDbPath) ? `${companyDbPath}.pre_v3.bak` : undefined,
         });
+        db.run("INSERT INTO app_settings (key, value) VALUES ('company_identity_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [String(row.id)]);
+        db.run("INSERT INTO app_settings (key, value) VALUES ('company_identity_name', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [row.name]);
         (0, persistence_1.atomicSaveDb)(db, companyDbPath, this.fsOpsOverride);
         this.activeCompanyDb = db;
         this.activeCompanyDbPath = companyDbPath;
         this.activeCompany = mapCompanyRow(row);
     }
     listCompanies() {
-        const rows = (0, sqlHelpers_1.queryAll)(this.registryDb, 'SELECT * FROM companies ORDER BY is_active DESC, id ASC');
+        const rows = (0, sqlHelpers_2.queryAll)(this.registryDb, 'SELECT * FROM companies ORDER BY is_active DESC, id ASC');
         return rows.map(mapCompanyRow);
     }
     getActiveCompany() {
@@ -244,7 +253,7 @@ class DatabaseManager {
         return this.getActiveCompany();
     }
     updateCompany(input) {
-        const existing = (0, sqlHelpers_1.queryOne)(this.registryDb, 'SELECT * FROM companies WHERE id = ?', [input.id]);
+        const existing = (0, sqlHelpers_2.queryOne)(this.registryDb, 'SELECT * FROM companies WHERE id = ?', [input.id]);
         if (!existing) {
             throw new Error(`Company ${input.id} not found.`);
         }
@@ -281,13 +290,13 @@ class DatabaseManager {
         ]);
         this.persistRegistry();
         if (this.activeCompany?.id === input.id) {
-            const updated = (0, sqlHelpers_1.queryOne)(this.registryDb, 'SELECT * FROM companies WHERE id = ?', [input.id]);
+            const updated = (0, sqlHelpers_2.queryOne)(this.registryDb, 'SELECT * FROM companies WHERE id = ?', [input.id]);
             this.activeCompany = mapCompanyRow(updated);
         }
         return this.getActiveCompany();
     }
     switchCompany(companyId) {
-        const target = (0, sqlHelpers_1.queryOne)(this.registryDb, 'SELECT id FROM companies WHERE id = ?', [companyId]);
+        const target = (0, sqlHelpers_2.queryOne)(this.registryDb, 'SELECT id FROM companies WHERE id = ?', [companyId]);
         if (!target) {
             throw new Error(`Company ${companyId} not found.`);
         }
@@ -308,15 +317,15 @@ class DatabaseManager {
     getDashboardSummary() {
         const db = this.getDb();
         const company = this.getActiveCompany();
-        const parties = (0, sqlHelpers_1.queryOne)(db, 'SELECT COUNT(*) AS cnt FROM parties')?.cnt ?? 0;
-        const items = (0, sqlHelpers_1.queryOne)(db, 'SELECT COUNT(*) AS cnt FROM items')?.cnt ?? 0;
-        const transactions = (0, sqlHelpers_1.queryOne)(db, 'SELECT COUNT(*) AS cnt FROM transactions')?.cnt ?? 0;
-        const taxRates = (0, sqlHelpers_1.queryOne)(db, 'SELECT COUNT(*) AS cnt FROM tax_rates')?.cnt ?? 0;
-        const receivable = (0, money_1.fromPaise)((0, sqlHelpers_1.queryOne)(db, "SELECT COALESCE(SUM(current_balance_paise), 0) AS total FROM parties WHERE balance_type = 'receivable'")?.total ?? 0);
-        const payable = (0, money_1.fromPaise)((0, sqlHelpers_1.queryOne)(db, "SELECT COALESCE(SUM(current_balance_paise), 0) AS total FROM parties WHERE balance_type = 'payable'")?.total ?? 0);
-        const salesThisMonth = (0, money_1.fromPaise)((0, sqlHelpers_1.queryOne)(db, "SELECT COALESCE(SUM(total_paise), 0) AS total FROM transactions WHERE txn_type = 'sale' AND strftime('%Y-%m', txn_date) = strftime('%Y-%m', 'now')")?.total ?? 0);
-        const purchasesThisMonth = (0, money_1.fromPaise)((0, sqlHelpers_1.queryOne)(db, "SELECT COALESCE(SUM(total_paise), 0) AS total FROM transactions WHERE txn_type = 'purchase' AND strftime('%Y-%m', txn_date) = strftime('%Y-%m', 'now')")?.total ?? 0);
-        const lowStockItems = (0, sqlHelpers_1.queryOne)(db, "SELECT COUNT(*) AS cnt FROM items WHERE type = 'product' AND min_stock_milli > 0 AND current_stock_milli <= min_stock_milli")?.cnt ?? 0;
+        const parties = (0, sqlHelpers_2.queryOne)(db, 'SELECT COUNT(*) AS cnt FROM parties')?.cnt ?? 0;
+        const items = (0, sqlHelpers_2.queryOne)(db, 'SELECT COUNT(*) AS cnt FROM items')?.cnt ?? 0;
+        const transactions = (0, sqlHelpers_2.queryOne)(db, 'SELECT COUNT(*) AS cnt FROM transactions')?.cnt ?? 0;
+        const taxRates = (0, sqlHelpers_2.queryOne)(db, 'SELECT COUNT(*) AS cnt FROM tax_rates')?.cnt ?? 0;
+        const receivable = (0, money_1.fromPaise)((0, sqlHelpers_2.queryOne)(db, "SELECT COALESCE(SUM(current_balance_paise), 0) AS total FROM parties WHERE balance_type = 'receivable'")?.total ?? 0);
+        const payable = (0, money_1.fromPaise)((0, sqlHelpers_2.queryOne)(db, "SELECT COALESCE(SUM(current_balance_paise), 0) AS total FROM parties WHERE balance_type = 'payable'")?.total ?? 0);
+        const salesThisMonth = (0, money_1.fromPaise)((0, sqlHelpers_2.queryOne)(db, "SELECT COALESCE(SUM(total_paise), 0) AS total FROM transactions WHERE txn_type = 'sale' AND strftime('%Y-%m', txn_date) = strftime('%Y-%m', 'now')")?.total ?? 0);
+        const purchasesThisMonth = (0, money_1.fromPaise)((0, sqlHelpers_2.queryOne)(db, "SELECT COALESCE(SUM(total_paise), 0) AS total FROM transactions WHERE txn_type = 'purchase' AND strftime('%Y-%m', txn_date) = strftime('%Y-%m', 'now')")?.total ?? 0);
+        const lowStockItems = (0, sqlHelpers_2.queryOne)(db, "SELECT COUNT(*) AS cnt FROM items WHERE type = 'product' AND min_stock_milli > 0 AND current_stock_milli <= min_stock_milli")?.cnt ?? 0;
         return {
             company,
             dbPath: this.activeCompanyDbPath,
@@ -325,7 +334,7 @@ class DatabaseManager {
         };
     }
     getSettings() {
-        const rows = (0, sqlHelpers_1.queryAll)(this.getDb(), 'SELECT key, value FROM app_settings');
+        const rows = (0, sqlHelpers_2.queryAll)(this.getDb(), 'SELECT key, value FROM app_settings');
         const map = new Map(rows.map((r) => [r.key, r.value]));
         return {
             decimal_places: Number(map.get('decimal_places') ?? 2),
@@ -385,7 +394,7 @@ class DatabaseManager {
         return this.getSettings();
     }
     listAccountingPeriods() {
-        const rows = (0, sqlHelpers_1.queryAll)(this.getDb(), 'SELECT id, fy_key, label, start_date, end_date, is_locked, locked_at FROM accounting_periods ORDER BY start_date DESC');
+        const rows = (0, sqlHelpers_2.queryAll)(this.getDb(), 'SELECT id, fy_key, label, start_date, end_date, is_locked, locked_at FROM accounting_periods ORDER BY start_date DESC');
         return rows.map((r) => ({ ...r, is_locked: r.is_locked === 1 }));
     }
     createAccountingPeriod(input) {
@@ -414,7 +423,7 @@ class DatabaseManager {
     }
     lockAccountingPeriod(fyKey, reason) {
         const db = this.getDb();
-        const period = (0, sqlHelpers_1.queryOne)(db, 'SELECT id, is_locked FROM accounting_periods WHERE fy_key = ?', [fyKey]);
+        const period = (0, sqlHelpers_2.queryOne)(db, 'SELECT id, is_locked FROM accounting_periods WHERE fy_key = ?', [fyKey]);
         if (!period)
             throw new Error(`Accounting period ${fyKey} not found.`);
         db.run('BEGIN TRANSACTION;');
@@ -442,7 +451,7 @@ class DatabaseManager {
     }
     unlockAccountingPeriod(fyKey, reason) {
         const db = this.getDb();
-        const period = (0, sqlHelpers_1.queryOne)(db, 'SELECT id FROM accounting_periods WHERE fy_key = ?', [fyKey]);
+        const period = (0, sqlHelpers_2.queryOne)(db, 'SELECT id FROM accounting_periods WHERE fy_key = ?', [fyKey]);
         if (!period)
             throw new Error(`Accounting period ${fyKey} not found.`);
         if (!reason.trim()) {
@@ -474,9 +483,141 @@ class DatabaseManager {
     listPeriodAuditLogs(fyKey) {
         const db = this.getDb();
         if (fyKey) {
-            return (0, sqlHelpers_1.queryAll)(db, 'SELECT id, fy_key, action, reason, created_at FROM period_audit_logs WHERE fy_key = ? ORDER BY id DESC', [fyKey]);
+            return (0, sqlHelpers_2.queryAll)(db, 'SELECT id, fy_key, action, reason, created_at FROM period_audit_logs WHERE fy_key = ? ORDER BY id DESC', [fyKey]);
         }
-        return (0, sqlHelpers_1.queryAll)(db, 'SELECT id, fy_key, action, reason, created_at FROM period_audit_logs ORDER BY id DESC');
+        return (0, sqlHelpers_2.queryAll)(db, 'SELECT id, fy_key, action, reason, created_at FROM period_audit_logs ORDER BY id DESC');
+    }
+    exportBackupToFile(destPath) {
+        const db = this.getDb();
+        const company = this.getActiveCompany();
+        if (!(0, persistence_1.verifySqliteIntegrity)(db)) {
+            throw new Error('Active company database failed integrity check; aborting backup.');
+        }
+        (0, persistence_1.atomicSaveDb)(db, destPath, this.fsOpsOverride);
+        const verifyBuf = node_fs_1.default.readFileSync(destPath);
+        const checkDb = new this.sqlJs.Database(verifyBuf);
+        try {
+            if (!(0, persistence_1.verifySqliteIntegrity)(checkDb)) {
+                throw new Error('Exported backup file failed post-write integrity verification.');
+            }
+        }
+        finally {
+            checkDb.close();
+        }
+        return {
+            filePath: destPath,
+            sizeBytes: verifyBuf.length,
+            companyName: company.name,
+        };
+    }
+    inspectBackupFile(srcPath) {
+        if (!node_fs_1.default.existsSync(srcPath)) {
+            throw new Error('Selected backup file does not exist.');
+        }
+        const buf = node_fs_1.default.readFileSync(srcPath);
+        if (buf.length === 0) {
+            throw new Error('Selected backup file is empty.');
+        }
+        const bakDb = new this.sqlJs.Database(buf);
+        try {
+            if (!(0, persistence_1.verifySqliteIntegrity)(bakDb)) {
+                throw new Error('Backup file failed SQLite integrity_check (corrupted or invalid file).');
+            }
+            const fkIssues = bakDb.exec('PRAGMA foreign_key_check;');
+            if (fkIssues.length > 0 && fkIssues[0].values.length > 0) {
+                throw new Error('Backup file failed SQLite foreign_key_check.');
+            }
+            const requiredTables = ['parties', 'items', 'transactions', 'accounts', 'app_settings'];
+            for (const tbl of requiredTables) {
+                const exists = (0, sqlHelpers_2.queryOne)(bakDb, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [tbl]);
+                if (!exists) {
+                    throw new Error(`Invalid VyaparFlow backup: missing required table "${tbl}".`);
+                }
+            }
+            const idRow = (0, sqlHelpers_2.queryOne)(bakDb, "SELECT value FROM app_settings WHERE key = 'company_identity_id'");
+            const nameRow = (0, sqlHelpers_2.queryOne)(bakDb, "SELECT value FROM app_settings WHERE key = 'company_identity_name'");
+            const partiesCount = (0, sqlHelpers_2.queryOne)(bakDb, 'SELECT COUNT(*) AS c FROM parties')?.c ?? 0;
+            const itemsCount = (0, sqlHelpers_2.queryOne)(bakDb, 'SELECT COUNT(*) AS c FROM items')?.c ?? 0;
+            const txnsCount = (0, sqlHelpers_2.queryOne)(bakDb, 'SELECT COUNT(*) AS c FROM transactions')?.c ?? 0;
+            const active = this.getActiveCompany();
+            const backupCompanyId = idRow?.value ?? null;
+            const backupCompanyName = nameRow?.value ?? null;
+            const matchesActiveCompany = !backupCompanyId || backupCompanyId === String(active.id);
+            return {
+                sizeBytes: buf.length,
+                backupCompanyId,
+                backupCompanyName,
+                partiesCount,
+                itemsCount,
+                txnsCount,
+                matchesActiveCompany,
+            };
+        }
+        finally {
+            bakDb.close();
+        }
+    }
+    restoreBackupFromFile(srcPath, opts) {
+        const info = this.inspectBackupFile(srcPath);
+        const active = this.getActiveCompany();
+        if (!info.matchesActiveCompany && !opts?.allowDifferentCompany) {
+            throw new Error(`Company mismatch: backup belongs to "${info.backupCompanyName || 'Unknown'}" (ID ${info.backupCompanyId}), ` +
+                `but active company is "${active.name}" (ID ${active.id}). Explicit confirmation is required.`);
+        }
+        const activeDb = this.getDb();
+        const activePath = this.activeCompanyDbPath;
+        if (!activePath) {
+            throw new Error('Active company database path is not initialized.');
+        }
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const safetyBackupPath = `${activePath}.pre_restore_${stamp}.bak`;
+        (0, persistence_1.atomicSaveDb)(activeDb, safetyBackupPath, this.fsOpsOverride);
+        const buf = node_fs_1.default.readFileSync(srcPath);
+        const restoredDb = new this.sqlJs.Database(buf);
+        try {
+            if (!(0, persistence_1.verifySqliteIntegrity)(restoredDb)) {
+                throw new Error('Backup failed integrity check during restore.');
+            }
+            restoredDb.run('PRAGMA foreign_keys = ON;');
+            (0, schema_1.runCompanyMigrations)(restoredDb);
+            const fkIssues = restoredDb.exec('PRAGMA foreign_key_check;');
+            if (fkIssues.length > 0 && fkIssues[0].values.length > 0) {
+                throw new Error('Restored database failed foreign_key_check.');
+            }
+            restoredDb.run("INSERT INTO app_settings (key, value) VALUES ('company_identity_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [String(active.id)]);
+            restoredDb.run("INSERT INTO app_settings (key, value) VALUES ('company_identity_name', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [active.name]);
+            (0, persistence_1.atomicSaveDb)(restoredDb, activePath, this.fsOpsOverride);
+            this.activeCompanyDb?.close();
+            this.activeCompanyDb = restoredDb;
+            return {
+                restoredFrom: srcPath,
+                safetyBackupPath,
+                companyName: active.name,
+                txnsCount: info.txnsCount,
+            };
+        }
+        catch (err) {
+            try {
+                restoredDb.close();
+            }
+            catch {
+                // ignore
+            }
+            throw err;
+        }
+    }
+    runAtomicBatch(fn) {
+        const db = this.getDb();
+        this.batchSuppressPersist = true;
+        let result;
+        try {
+            result = (0, sqlHelpers_1.runInTransaction)(db, fn);
+        }
+        finally {
+            this.batchSuppressPersist = false;
+        }
+        this.persistActiveCompany();
+        return result;
     }
     getDb() {
         if (!this.activeCompanyDb) {

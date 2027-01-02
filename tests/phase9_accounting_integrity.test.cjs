@@ -51,6 +51,7 @@ test('Phase 9: Full End-to-End Independent Accounting Integrity & Reconciliation
       purchase_price: 100,
       tax_rate_id: tax18.id,
       opening_stock: 10,
+      opening_date: '2026-12-01',
     });
     const svc = dm.masters.saveItem({
       type: 'service',

@@ -16,5 +16,6 @@
 - **Database Path Traversal Guard (`electron/db/database.ts`):** Added `path.basename(row.db_file) !== row.db_file || row.db_file.includes('..')` validation before opening any company database file.
 - **Encryption-at-Rest Decision:** `sql.js` (WASM SQLite) does not include SQLCipher. Custom cryptography was explicitly rejected. Local `.sqlite` and `.bak` files remain unencrypted at rest; deployment safeguards require Windows BitLocker / EFS and per-user Windows OS profile ACLs (`%APPDATA%`).
 
-## Phase 10.9 Verification (`2026-12-30`)
+## Phase 10.9 & Phase 12.0 Verification (`2026-12-30`)
 - Automated regression tests in `tests/phase10_9_release_readiness.test.cjs` verified `sanitizeExportFilename()`, `loadDbWithRecovery()` corrupted-file rejection, and `DatabaseManager.switchCompany()` path-traversal rejection (`../evil.sqlite`). `npm audit --omit=dev --json` reported `0` vulnerabilities.
+- Phase 12.0 evaluated SQLCipher vs Windows BitLocker/EFS vs app-level field encryption (`PHASE_12_PRODUCTION_HARDENING_REPORT.md`): BitLocker + per-user `%APPDATA%` ACLs required for controlled pilot; SQLCipher migration deferred as a future native-addon architecture change.

@@ -81,5 +81,6 @@ Measured in `tests/phase10_8_rc_verification.test.cjs` on a `15,761,408`-byte (`
 
 ## 6. Remaining Release Blockers (Before Public External Distribution)
 
-1. **Authenticode Code Signing (`Not Verified`):** Configure an EV/OV Authenticode certificate so `VyaparFlow Setup 0.1.0.exe` and `VyaparFlow.exe` are signed and do not trigger Windows SmartScreen warnings.
+1. **Authenticode Code Signing (`Not Verified` / `BLOCKED`):** Verified via `Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert` & `Cert:\LocalMachine\My` (`0` certs) and `Get-AuthenticodeSignature` (`Status: NotSigned` on `VyaparFlow.exe` and `VyaparFlow Setup 0.1.0.exe`). Configure an EV/OV Authenticode certificate (`CSC_LINK` / `CSC_KEY_PASSWORD`) before external distribution.
 2. **Clean-Machine Installer QA (`Not Verified`):** Test NSIS install, upgrade over an older version, and uninstall on a separate clean Windows machine.
+3. **Phase 12.0 Production Hardening:** See [PHASE_12_PRODUCTION_HARDENING_REPORT.md](file:///C:/Projects/billing/knowledge/PHASE_12_PRODUCTION_HARDENING_REPORT.md) (`62/62` tests passing, `0` unexplained financial discrepancies, controlled pilot only).

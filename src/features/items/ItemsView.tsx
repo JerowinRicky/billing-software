@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { ArrowUpDown, Pencil, Plus, Search, Trash2, Wand2, X } from 'lucide-react';
+import { ArrowUpDown, Barcode, Download, Pencil, Plus, Search, Trash2, Wand2, X } from 'lucide-react';
 import { COMMON_HSN_SAC, type CessMode, type TaxClassification } from '@shared/gst';
 import type {
   Item,
@@ -10,6 +10,7 @@ import type {
   TaxRate,
   Warehouse,
 } from '@shared/types';
+import { BulkEditItemsModal } from './BulkEditItemsModal';
 
 interface ItemsViewProps {
   currency: string;
@@ -34,6 +35,13 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
   const [stopNegativeStock, setStopNegativeStock] = useState(false);
   const [search, setSearch] = useState('');
   const [filterType, setFilterType] = useState<'all' | 'product' | 'service' | 'low'>('all');
+  const [filterCategoryId, setFilterCategoryId] = useState<string>('');
+  const [filterStatus, setFilterStatus] = useState<'all' | 'active' | 'inactive'>('all');
+  const [page, setPage] = useState(0);
+  const [totalItems, setTotalItems] = useState(0);
+  const PAGE_SIZE = 100;
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [showBulkModal, setShowBulkModal] = useState(false);
   const [showForm, setShowForm] = useState(false);
   const [activeTab, setActiveTab] = useState<'pricing' | 'stock'>('pricing');
   const [editing, setEditing] = useState<Item | null>(null);
@@ -44,6 +52,9 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
   const [type, setType] = useState<ItemType>('product');
   const [name, setName] = useState('');
   const [sku, setSku] = useState('');
+  const [barcode, setBarcode] = useState('');
+  const [description, setDescription] = useState('');
+  const [isActive, setIsActive] = useState(true);
   const [hsnSac, setHsnSac] = useState('');
   const [categoryId, setCategoryId] = useState<string>('');
   const [newCategory, setNewCategory] = useState('');
@@ -71,20 +82,32 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
   const [cessRatePercent, setCessRatePercent] = useState('0');
   const [cessPerUnit, setCessPerUnit] = useState('0');
 
+  const currentFilter = {
+    search: search.trim() || undefined,
+    type: filterType,
+    categoryId: filterCategoryId ? Number(filterCategoryId) : null,
+    status: filterStatus,
+  };
+
   const loadData = useCallback(async () => {
-    const [itemList, catList, taxList, settings, whList] = await Promise.all([
-      window.billingApi.listItems(),
+    const [itemPage, catList, taxList, settings, whList] = await Promise.all([
+      window.billingApi.listItemsPage({
+        ...currentFilter,
+        limit: PAGE_SIZE,
+        offset: page * PAGE_SIZE,
+      }),
       window.billingApi.listCategories(),
       window.billingApi.listTaxRates(),
       window.billingApi.getSettings(),
       window.billingApi.listWarehouses(false),
     ]);
-    setItems(itemList);
+    setItems(itemPage.rows);
+    setTotalItems(itemPage.total);
     setCategories(catList);
     setTaxRates(taxList);
     setWarehouses(whList);
     setStopNegativeStock(settings.stop_negative_stock);
-  }, []);
+  }, [page, search, filterType, filterCategoryId, filterStatus]);
 
   useEffect(() => {
     void loadData();
@@ -96,6 +119,9 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
     setType('product');
     setName('');
     setSku('');
+    setBarcode('');
+    setDescription('');
+    setIsActive(true);
     setHsnSac('');
     setCategoryId('');
     setUnit('PCS');
@@ -129,6 +155,9 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
     setType(item.type);
     setName(item.name);
     setSku(item.sku);
+    setBarcode(item.barcode || '');
+    setDescription(item.description || '');
+    setIsActive(item.is_active !== false);
     setHsnSac(item.hsn_sac);
     setCategoryId(item.category_id ? String(item.category_id) : '');
     setUnit(item.unit);
@@ -172,6 +201,11 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
     setSku(code);
   };
 
+  const handleGenerateBarcode = async () => {
+    const bc = await window.billingApi.generateItemBarcode();
+    setBarcode(bc);
+  };
+
   const handleAddCategory = async () => {
     if (!newCategory.trim()) return;
     const cat = await window.billingApi.createCategory(newCategory.trim());
@@ -188,6 +222,9 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
         type,
         name,
         sku,
+        barcode,
+        description,
+        is_active: isActive,
         hsn_sac: hsnSac,
         category_id: categoryId ? Number(categoryId) : null,
         unit,
@@ -258,23 +295,93 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
     }
   };
 
-  const filtered = items.filter((it) => {
-    if (filterType === 'product' && it.type !== 'product') return false;
-    if (filterType === 'service' && it.type !== 'service') return false;
-    if (
-      filterType === 'low' &&
-      !(it.type === 'product' && it.min_stock > 0 && it.current_stock <= it.min_stock)
-    ) {
-      return false;
+  const filtered = items;
+  const visibleIds = filtered.map((it) => it.id);
+  const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.includes(id));
+
+  const toggleRow = (id: number) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const toggleVisible = () => {
+    if (allVisibleSelected) {
+      setSelectedIds((prev) => prev.filter((id) => !visibleIds.includes(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
     }
-    const q = search.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      it.name.toLowerCase().includes(q) ||
-      it.sku.toLowerCase().includes(q) ||
-      it.hsn_sac.toLowerCase().includes(q)
-    );
-  });
+  };
+
+  const handleSelectAllFiltered = async () => {
+    const ids = await window.billingApi.listFilteredItemIds(currentFilter);
+    setSelectedIds(ids);
+  };
+
+  const handleQuickStatus = async (active: boolean) => {
+    if (selectedIds.length === 0) return;
+    setError(null);
+    try {
+      await window.billingApi.executeBulkItemUpdate(selectedIds, { is_active: active });
+      await loadData();
+      onDataChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update status.');
+    }
+  };
+
+  const handleQuickGenerateBarcodes = async () => {
+    if (selectedIds.length === 0) return;
+    setError(null);
+    try {
+      await window.billingApi.executeBulkItemUpdate(selectedIds, { generate_missing_barcodes: true });
+      await loadData();
+      onDataChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to generate barcodes.');
+    }
+  };
+
+  const exportItemsCsv = async (mode: 'selected' | 'filtered' | 'all' | 'template') => {
+    const header = ['Name', 'Type', 'SKU', 'Barcode', 'HSN/SAC', 'Unit', 'Tax Rate', 'Purchase Price', 'Selling Price', 'Opening Stock', 'Description'];
+    if (mode === 'template') {
+      const sample = ['Sample Router', 'product', 'SKU-001', '890000000001', '85176290', 'PCS', '18', '1000', '1500', '0', 'Sample item'];
+      await window.billingApi.exportCsvFile('items-import-template', [header.join(','), sample.join(',')].join('\r\n'));
+      return;
+    }
+    const allList = await window.billingApi.listItems();
+    let targetRows = allList;
+    if (mode === 'selected') {
+      const set = new Set(selectedIds);
+      targetRows = allList.filter((it) => set.has(it.id));
+    } else if (mode === 'filtered') {
+      const fIds = new Set(await window.billingApi.listFilteredItemIds(currentFilter));
+      targetRows = allList.filter((it) => fIds.has(it.id));
+    }
+    const esc = (v: unknown) => {
+      const s = String(v ?? '');
+      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const lines = [
+      header.join(','),
+      ...targetRows.map((it) =>
+        [
+          it.name,
+          it.type,
+          it.sku,
+          it.barcode,
+          it.hsn_sac,
+          it.unit,
+          it.tax_rate_percent ?? 0,
+          it.purchase_price,
+          it.sale_price,
+          0, // Never overwrite stock quantities on re-import
+          it.description,
+        ]
+          .map(esc)
+          .join(',')
+      ),
+    ];
+    await window.billingApi.exportCsvFile(`items-${mode}`, lines.join('\r\n'));
+  };
 
   const openingStockValue =
     (Number(openingStock) || 0) * (Number(purchasePrice) || 0);
@@ -282,35 +389,117 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
   return (
     <div className="card">
       <div className="toolbar">
-        <div className="toolbar-left">
+        <div className="toolbar-left" style={{ flexWrap: 'wrap', gap: 8 }}>
           <div className="search-box">
             <Search size={15} />
             <input
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search item, code, HSN/SAC..."
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(0);
+              }}
+              placeholder="Search item, code, barcode, HSN/SAC..."
             />
           </div>
           <select
             className="select-input"
             value={filterType}
-            onChange={(e) =>
-              setFilterType(e.target.value as 'all' | 'product' | 'service' | 'low')
-            }
+            onChange={(e) => {
+              setFilterType(e.target.value as 'all' | 'product' | 'service' | 'low');
+              setPage(0);
+            }}
           >
-            <option value="all">All Items</option>
+            <option value="all">All Types</option>
             <option value="product">Products</option>
             <option value="service">Services</option>
             <option value="low">Low Stock</option>
+          </select>
+          <select
+            className="select-input"
+            value={filterCategoryId}
+            onChange={(e) => {
+              setFilterCategoryId(e.target.value);
+              setPage(0);
+            }}
+          >
+            <option value="">All Categories</option>
+            {categories.map((c) => (
+              <option key={c.id} value={c.id}>{c.name}</option>
+            ))}
+          </select>
+          <select
+            className="select-input"
+            value={filterStatus}
+            onChange={(e) => {
+              setFilterStatus(e.target.value as 'all' | 'active' | 'inactive');
+              setPage(0);
+            }}
+          >
+            <option value="all">All Status</option>
+            <option value="active">Active</option>
+            <option value="inactive">Inactive</option>
           </select>
           <span className="badge" title="Configured in Settings">
             {stopNegativeStock ? 'Negative Stock Blocked' : 'Negative Stock Allowed'}
           </span>
         </div>
-        <button className="btn btn-primary" onClick={openCreate}>
-          <Plus size={15} /> Add Item
-        </button>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button type="button" className="btn" onClick={() => void exportItemsCsv('filtered')}>
+            <Download size={14} /> Export Filtered
+          </button>
+          <button type="button" className="btn" onClick={() => void exportItemsCsv('template')}>
+            Template
+          </button>
+          <button className="btn btn-primary" onClick={openCreate}>
+            <Plus size={15} /> Add Item
+          </button>
+        </div>
       </div>
+
+      {selectedIds.length > 0 && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 8,
+            padding: '8px 14px',
+            background: '#eff6ff',
+            borderBottom: '1px solid #bfdbfe',
+            fontSize: 13,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <strong>{selectedIds.length} selected</strong>
+            {selectedIds.length < totalItems && (
+              <button type="button" className="btn" onClick={() => void handleSelectAllFiltered()}>
+                Select all {totalItems} filtered
+              </button>
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <button type="button" className="btn btn-primary" onClick={() => setShowBulkModal(true)}>
+              Bulk Edit
+            </button>
+            <button type="button" className="btn" onClick={() => void handleQuickStatus(true)}>
+              Activate
+            </button>
+            <button type="button" className="btn" onClick={() => void handleQuickStatus(false)}>
+              Deactivate
+            </button>
+            <button type="button" className="btn" onClick={() => void handleQuickGenerateBarcodes()}>
+              <Barcode size={14} /> Gen Barcodes
+            </button>
+            <button type="button" className="btn" onClick={() => void exportItemsCsv('selected')}>
+              <Download size={14} /> Export Selected
+            </button>
+            <button type="button" className="btn" onClick={() => setSelectedIds([])}>
+              Clear
+            </button>
+          </div>
+        </div>
+      )}
 
       {error && !showForm && !adjustItem && <div className="error-banner">{error}</div>}
 
@@ -318,6 +507,14 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
         <table className="data-table">
           <thead>
             <tr>
+              <th style={{ width: 32 }}>
+                <input
+                  type="checkbox"
+                  aria-label="Select visible items"
+                  checked={allVisibleSelected}
+                  onChange={toggleVisible}
+                />
+              </th>
               <th>Item Name</th>
               <th>Type</th>
               <th>HSN/SAC</th>
@@ -331,7 +528,7 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
           <tbody>
             {filtered.length === 0 ? (
               <tr>
-                <td colSpan={8} className="empty-cell">
+                <td colSpan={9} className="empty-cell">
                   No items found. Click &ldquo;Add Item&rdquo; to create products or services.
                 </td>
               </tr>
@@ -339,11 +536,26 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
               filtered.map((it) => {
                 const isLow =
                   it.type === 'product' && it.min_stock > 0 && it.current_stock <= it.min_stock;
+                const isChecked = selectedIds.includes(it.id);
                 return (
-                  <tr key={it.id}>
+                  <tr key={it.id} style={{ opacity: it.is_active ? 1 : 0.6 }}>
                     <td>
-                      <div style={{ fontWeight: 600 }}>{it.name}</div>
-                      {it.sku && <div style={{ fontSize: 11, color: '#64748b' }}>Code: {it.sku}</div>}
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${it.name}`}
+                        checked={isChecked}
+                        onChange={() => toggleRow(it.id)}
+                      />
+                    </td>
+                    <td>
+                      <div style={{ fontWeight: 600 }}>
+                        {it.name} {!it.is_active && <span className="badge">Inactive</span>}
+                      </div>
+                      {(it.sku || it.barcode) && (
+                        <div style={{ fontSize: 11, color: '#64748b' }}>
+                          {it.sku ? `Code: ${it.sku}` : ''} {it.barcode ? `| Barcode: ${it.barcode}` : ''}
+                        </div>
+                      )}
                     </td>
                     <td>
                       <span className={`badge badge-${it.type}`}>{it.type}</span>
@@ -394,6 +606,29 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
             )}
           </tbody>
         </table>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 14px', borderTop: '1px solid #e2e8f0', fontSize: 13 }}>
+          <span>
+            Showing {filtered.length === 0 ? 0 : page * PAGE_SIZE + 1}–{page * PAGE_SIZE + filtered.length} of {totalItems}
+          </span>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              type="button"
+              className="btn"
+              disabled={page === 0}
+              onClick={() => setPage((p) => Math.max(0, p - 1))}
+            >
+              Prev
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={(page + 1) * PAGE_SIZE >= totalItems}
+              onClick={() => setPage((p) => p + 1)}
+            >
+              Next
+            </button>
+          </div>
+        </div>
       </div>
 
       {showForm && (
@@ -460,11 +695,40 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
                       style={{ flex: 1 }}
                       value={sku}
                       onChange={(e) => setSku(e.target.value)}
-                      placeholder="SKU / Barcode"
+                      placeholder="SKU"
                     />
                     <button type="button" className="btn" onClick={() => void handleAssignCode()}>
                       <Wand2 size={14} /> Assign
                     </button>
+                  </div>
+                </div>
+                <div className="field">
+                  <span>Barcode</span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <input
+                      style={{ flex: 1 }}
+                      value={barcode}
+                      onChange={(e) => setBarcode(e.target.value)}
+                      placeholder="EAN / Barcode"
+                    />
+                    <button type="button" className="btn" onClick={() => void handleGenerateBarcode()}>
+                      <Barcode size={14} /> Gen
+                    </button>
+                  </div>
+                </div>
+                <div className="field">
+                  <span>Description &amp; Status</span>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <input
+                      style={{ flex: 1 }}
+                      value={description}
+                      onChange={(e) => setDescription(e.target.value)}
+                      placeholder="Optional description..."
+                    />
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
+                      <input type="checkbox" checked={isActive} onChange={(e) => setIsActive(e.target.checked)} />
+                      Active
+                    </label>
                   </div>
                 </div>
                 <label className="field">
@@ -843,6 +1107,19 @@ export function ItemsView({ currency, onDataChanged }: ItemsViewProps) {
             </table>
           </div>
         </div>
+      )}
+
+      {showBulkModal && (
+        <BulkEditItemsModal
+          selectedIds={selectedIds}
+          categories={categories}
+          taxRates={taxRates}
+          onClose={() => setShowBulkModal(false)}
+          onApplied={() => {
+            void loadData();
+            onDataChanged();
+          }}
+        />
       )}
     </div>
   );

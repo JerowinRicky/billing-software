@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Lock, Plus, Save, Unlock } from 'lucide-react';
 import type { AccountingPeriod, AppSettings, PeriodAuditLog, TaxRate } from '@shared/types';
+import { LicensePanel } from './LicensePanel';
 
 export function SettingsView() {
   const [taxRates, setTaxRates] = useState<TaxRate[]>([]);
@@ -61,6 +62,7 @@ export function SettingsView() {
 
   return (
     <div style={{ display: 'grid', gap: 16 }}>
+      <LicensePanel />
       {settings && (
         <div className="card">
           <h3 className="section-title">General Application Settings</h3>

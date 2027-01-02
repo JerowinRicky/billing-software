@@ -9,12 +9,19 @@ const electron_1 = require("electron");
 const node_fs_1 = __importDefault(require("node:fs"));
 const node_path_1 = __importDefault(require("node:path"));
 const ipc_channels_1 = require("../../shared/ipc-channels");
+const importParser_1 = require("../db/importParser");
 function sanitizeExportFilename(suggestedName) {
     const base = node_path_1.default.basename(String(suggestedName || 'export'));
     const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
     return cleaned || 'export';
 }
-function registerIpcHandlers(dbManager) {
+function registerIpcHandlers(dbManager, licensingManager) {
+    if (licensingManager) {
+        electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.LICENSE_GET_STATUS, () => licensingManager.getStatus());
+        electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.LICENSE_ACTIVATE, (_e, input) => licensingManager.activate(input));
+        electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.LICENSE_REFRESH, () => licensingManager.refreshOnline());
+        electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.LICENSE_DEACTIVATE, (_e, reason) => licensingManager.deactivate(reason));
+    }
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.APP_INFO, () => ({
         version: electron_1.app.getVersion(),
         electron: process.versions.electron,
@@ -41,6 +48,11 @@ function registerIpcHandlers(dbManager) {
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ITEM_SAVE, (_e, input) => dbManager.withWriteLock(() => dbManager.masters.saveItem(input)));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ITEM_DELETE, (_e, itemId) => dbManager.withWriteLock(() => dbManager.masters.deleteItem(itemId)));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ITEM_ASSIGN_CODE, () => dbManager.masters.assignItemCode());
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ITEM_LIST_PAGE, (_e, filter) => dbManager.masters.listItemsPage(filter));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ITEM_LIST_FILTERED_IDS, (_e, filter) => dbManager.masters.listFilteredItemIds(filter));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ITEM_GENERATE_BARCODE, () => dbManager.masters.generateItemBarcode());
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ITEM_BULK_PREVIEW, (_e, itemIds, patch) => dbManager.masters.previewBulkItemUpdate(itemIds, patch));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ITEM_BULK_EXECUTE, (_e, itemIds, patch) => dbManager.withWriteLock(() => dbManager.masters.executeBulkItemUpdate(itemIds, patch)));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ITEM_ADJUST_STOCK, (_e, input) => dbManager.withWriteLock(() => dbManager.masters.adjustStock(input)));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ITEM_STOCK_MOVEMENTS, (_e, itemId) => dbManager.masters.getStockMovements(itemId));
     // Transactions
@@ -48,11 +60,20 @@ function registerIpcHandlers(dbManager) {
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_LIST_PAGE, (_e, txnTypes, opts) => dbManager.transactions.listTransactionsPage(txnTypes, opts));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_DETAIL, (_e, txnId) => dbManager.transactions.getTransactionDetail(txnId));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_NEXT_NUMBER, (_e, txnType) => dbManager.transactions.getNextTxnNumber(txnType));
-    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_CREATE, (_e, input) => dbManager.withWriteLock(() => dbManager.transactions.createTransaction(input)));
-    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_UPDATE_DOC, (_e, input) => dbManager.withWriteLock(() => dbManager.transactions.updateOrderOrChallan(input)));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_CREATE, (_e, input) => {
+        licensingManager?.assertWriteAllowed();
+        return dbManager.withWriteLock(() => dbManager.transactions.createTransaction(input));
+    });
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_UPDATE_DOC, (_e, input) => {
+        licensingManager?.assertWriteAllowed();
+        return dbManager.withWriteLock(() => dbManager.transactions.updateOrderOrChallan(input));
+    });
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_CANCEL, (_e, txnId, reason) => dbManager.withWriteLock(() => dbManager.transactions.cancelTransaction(txnId, reason)));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_CONVERSION_CONTEXT, (_e, parentTxnId) => dbManager.transactions.getDocumentConversionContext(parentTxnId));
-    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_CONVERT_ESTIMATE, (_e, estimateId) => dbManager.withWriteLock(() => dbManager.transactions.convertEstimateToSale(estimateId)));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_CONVERT_ESTIMATE, (_e, estimateId) => {
+        licensingManager?.assertWriteAllowed();
+        return dbManager.withWriteLock(() => dbManager.transactions.convertEstimateToSale(estimateId));
+    });
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_DELETE, (_e, txnId) => dbManager.withWriteLock(() => dbManager.transactions.deleteTransaction(txnId)));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_ELIGIBLE_FOR_RETURN, () => dbManager.transactions.listEligibleSalesForReturn());
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TXN_RETURN_CONTEXT, (_e, saleTxnId) => dbManager.transactions.getSaleReturnContext(saleTxnId));
@@ -90,6 +111,60 @@ function registerIpcHandlers(dbManager) {
         node_fs_1.default.writeFileSync(filePath, csvContent, 'utf8');
         return { saved: true, filePath };
     });
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.BACKUP_EXPORT, async (event) => {
+        const win = electron_1.BrowserWindow.fromWebContents(event.sender);
+        if (!win)
+            return { saved: false };
+        const company = dbManager.getActiveCompany();
+        const safeName = sanitizeExportFilename(`vyaparflow-backup-${company.name}`);
+        const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+        const { canceled, filePath } = await electron_1.dialog.showSaveDialog(win, {
+            title: 'Save Company Database Backup',
+            defaultPath: `${safeName}-${stamp}.sqlite`,
+            filters: [{ name: 'SQLite Backup', extensions: ['sqlite', 'db'] }],
+        });
+        if (canceled || !filePath)
+            return { saved: false };
+        const res = await dbManager.withWriteLock(() => dbManager.exportBackupToFile(filePath));
+        return { saved: true, ...res };
+    });
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.BACKUP_PICK_AND_INSPECT, async (event) => {
+        const win = electron_1.BrowserWindow.fromWebContents(event.sender);
+        if (!win)
+            return { canceled: true };
+        const { canceled, filePaths } = await electron_1.dialog.showOpenDialog(win, {
+            title: 'Select VyaparFlow Backup File',
+            properties: ['openFile'],
+            filters: [{ name: 'SQLite Backup', extensions: ['sqlite', 'db', 'bak'] }],
+        });
+        if (canceled || !filePaths || filePaths.length === 0)
+            return { canceled: true };
+        const filePath = filePaths[0];
+        const info = dbManager.inspectBackupFile(filePath);
+        return { canceled: false, filePath, info };
+    });
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.BACKUP_RESTORE, (_e, filePath, opts) => {
+        if (typeof filePath !== 'string' || !filePath.trim()) {
+            throw new Error('Backup file path is required.');
+        }
+        return dbManager.withWriteLock(() => dbManager.restoreBackupFromFile(filePath, opts));
+    });
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.IMPORT_PICK_AND_PARSE, async (event) => {
+        const win = electron_1.BrowserWindow.fromWebContents(event.sender);
+        if (!win)
+            return { canceled: true };
+        const { canceled, filePaths } = await electron_1.dialog.showOpenDialog(win, {
+            title: 'Select CSV or Excel File to Import',
+            properties: ['openFile'],
+            filters: [{ name: 'Spreadsheets', extensions: ['csv', 'xlsx'] }],
+        });
+        if (canceled || !filePaths || filePaths.length === 0)
+            return { canceled: true };
+        const file = await (0, importParser_1.parseImportFile)(filePaths[0]);
+        return { canceled: false, file };
+    });
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.IMPORT_VALIDATE, (_e, input) => dbManager.importer.validateImportRows(input));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.IMPORT_EXECUTE, (_e, input) => dbManager.withWriteLock(() => dbManager.importer.executeImport(input)));
     // Reports
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.REPORT_DAYBOOK, (_e, filter) => dbManager.reports.getDaybook(filter));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.REPORT_STOCK_SUMMARY, (_e, filter) => dbManager.reports.getStockSummary(filter));
@@ -127,11 +202,17 @@ function registerIpcHandlers(dbManager) {
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.WAREHOUSE_ITEM_STOCK, (_e, itemId, warehouseId) => dbManager.inventory.getWarehouseStock(itemId, warehouseId));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.WAREHOUSE_STOCK_SUMMARY, (_e, warehouseId) => dbManager.reports.getWarehouseStockSummary(warehouseId));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TRANSFER_LIST, () => dbManager.inventory.listStockTransfers());
-    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TRANSFER_CREATE, (_e, input) => dbManager.withWriteLock(() => dbManager.inventory.createStockTransfer(input)));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TRANSFER_CREATE, (_e, input) => {
+        licensingManager?.assertWriteAllowed();
+        return dbManager.withWriteLock(() => dbManager.inventory.createStockTransfer(input));
+    });
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.TRANSFER_REVERSE, (_e, transferId, reverseDate) => dbManager.withWriteLock(() => dbManager.inventory.reverseStockTransfer(transferId, reverseDate)));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ADJ_LIST, (_e, kind) => dbManager.advancedInventory.listStockAdjustments(kind));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ADJ_SAVE, (_e, input) => dbManager.withWriteLock(() => dbManager.advancedInventory.saveStockAdjustment(input)));
-    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ADJ_POST, (_e, adjustmentId) => dbManager.withWriteLock(() => dbManager.advancedInventory.postStockAdjustment(adjustmentId)));
+    electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ADJ_POST, (_e, adjustmentId) => {
+        licensingManager?.assertWriteAllowed();
+        return dbManager.withWriteLock(() => dbManager.advancedInventory.postStockAdjustment(adjustmentId));
+    });
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.ADJ_REVERSE, (_e, adjustmentId, reverseDate, reason) => dbManager.withWriteLock(() => dbManager.advancedInventory.reverseStockAdjustment(adjustmentId, reverseDate, reason)));
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.COUNT_LIST, () => dbManager.advancedInventory.listStockCounts());
     electron_1.ipcMain.handle(ipc_channels_1.IPC_CHANNELS.COUNT_DETAIL, (_e, countId) => dbManager.advancedInventory.getStockCountDetail(countId));
